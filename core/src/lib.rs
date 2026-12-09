@@ -1,0 +1,319 @@
+//! Turns tachoparser JSON output of driver card downloads into merged per-driver history.
+
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub start_min: u16,
+    pub end_min: u16,
+    /// "rest" | "availability" | "work" | "driving"
+    pub activity: &'static str,
+    pub card_present: bool,
+    pub team: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Day {
+    /// YYYY-MM-DD, UTC
+    pub date: String,
+    pub distance_km: u32,
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct VehicleUse {
+    pub registration: String,
+    pub first_use: String,
+    pub last_use: String,
+    pub odometer_begin: u64,
+    pub odometer_end: u64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Driver {
+    pub card_number: String,
+    pub surname: String,
+    pub first_names: String,
+    pub card_expiry: String,
+    pub days: Vec<Day>,
+    pub vehicles: Vec<VehicleUse>,
+    pub files: Vec<String>,
+}
+
+/// One parsed card download.
+#[derive(Debug)]
+pub struct CardDownload {
+    pub file: String,
+    pub driver: Driver,
+}
+
+/// Vehicle unit downloads start with the TREP prefix 0x76; card downloads start with an EF tag.
+pub fn is_vehicle_file(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&0x76)
+}
+
+fn s(v: &Value, path: &[&str]) -> String {
+    let mut cur = v;
+    for p in path {
+        cur = &cur[*p];
+    }
+    cur.as_str().unwrap_or("").trim().to_string()
+}
+
+fn activity_name(work_type: u64) -> &'static str {
+    match work_type {
+        0 => "rest",
+        1 => "availability",
+        2 => "work",
+        _ => "driving",
+    }
+}
+
+/// Builds day segments from activity change entries (each entry starts an activity at `minutes`).
+pub fn segments(changes: &[Value]) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::new();
+    for (i, c) in changes.iter().enumerate() {
+        let start = c["minutes"].as_u64().unwrap_or(0).min(1440) as u16;
+        let end = changes
+            .get(i + 1)
+            .and_then(|n| n["minutes"].as_u64())
+            .unwrap_or(1440)
+            .min(1440) as u16;
+        if end <= start {
+            continue;
+        }
+        let seg = Segment {
+            start_min: start,
+            end_min: end,
+            activity: activity_name(c["work_type"].as_u64().unwrap_or(0)),
+            card_present: c["card_present"].as_bool().unwrap_or(false),
+            team: c["team"].as_bool().unwrap_or(false),
+        };
+        // join neighbours with the same state so the timeline stays readable
+        if let Some(last) = out.last_mut() {
+            if last.end_min == seg.start_min
+                && last.activity == seg.activity
+                && last.card_present == seg.card_present
+                && last.team == seg.team
+            {
+                last.end_min = seg.end_min;
+                continue;
+            }
+        }
+        out.push(seg);
+    }
+    out
+}
+
+/// Reads tachoparser `-card` JSON. Returns None when the file holds no driver identification.
+pub fn parse_card(file: &str, v: &Value) -> Option<CardDownload> {
+    let id = &v["card_identification_and_driver_card_holder_identification_1"];
+    let card_number = s(id, &["card_identification", "card_number"]);
+    if card_number.is_empty() {
+        return None;
+    }
+    // Gen1 application holds the same days as Gen2 and tachoparser decodes it reliably.
+    let days = v["card_driver_activity_1"]["decoded_activity_daily_records"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|r| {
+            let date = r["activity_record_date"].as_str()?.get(..10)?.to_string();
+            if date.starts_with("1970") {
+                return None;
+            }
+            let changes = r["activity_change_info"].as_array()?;
+            Some(Day {
+                date,
+                distance_km: r["activity_day_distance"].as_u64().unwrap_or(0) as u32,
+                segments: segments(changes),
+            })
+        })
+        .collect();
+    let vehicles = v["card_vehicles_used_1"]["card_vehicle_records"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| {
+            let first = r["vehicle_first_use"].as_str().unwrap_or("");
+            !first.is_empty() && !first.starts_with("1970")
+        })
+        .map(|r| VehicleUse {
+            registration: s(r, &["vehicle_registration", "vehicle_registration_number"]),
+            first_use: s(r, &["vehicle_first_use"]),
+            last_use: s(r, &["vehicle_last_use"]),
+            odometer_begin: r["vehicle_odometer_begin"].as_u64().unwrap_or(0),
+            odometer_end: r["vehicle_odometer_end"].as_u64().unwrap_or(0),
+        })
+        .collect();
+    Some(CardDownload {
+        file: file.to_string(),
+        driver: Driver {
+            card_number,
+            surname: s(id, &["driver_card_holder_identification", "card_holder_name", "holder_surname"]),
+            first_names: s(id, &["driver_card_holder_identification", "card_holder_name", "holder_first_names"]),
+            card_expiry: s(id, &["card_identification", "card_expiry_date"]),
+            days,
+            vehicles,
+            files: vec![file.to_string()],
+        },
+    })
+}
+
+fn newest_day(d: &CardDownload) -> String {
+    d.driver.days.iter().map(|x| x.date.clone()).max().unwrap_or_default()
+}
+
+/// Merges overlapping downloads per card number. For a date present in several files the
+/// newest download wins, because the last day of an older download is usually unfinished.
+pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
+    downloads.sort_by_key(newest_day);
+    let mut by_card: BTreeMap<String, (Driver, BTreeMap<String, Day>, BTreeMap<String, VehicleUse>)> =
+        BTreeMap::new();
+    for d in downloads {
+        let entry = by_card
+            .entry(d.driver.card_number.clone())
+            .or_insert_with(|| (d.driver.clone(), BTreeMap::new(), BTreeMap::new()));
+        entry.0.surname = d.driver.surname.clone();
+        entry.0.first_names = d.driver.first_names.clone();
+        entry.0.card_expiry = d.driver.card_expiry.clone();
+        if !entry.0.files.contains(&d.file) {
+            entry.0.files.push(d.file.clone());
+        }
+        for day in d.driver.days {
+            entry.1.insert(day.date.clone(), day);
+        }
+        for v in d.driver.vehicles {
+            entry.2.insert(format!("{}|{}", v.first_use, v.registration), v);
+        }
+    }
+    by_card
+        .into_values()
+        .map(|(mut drv, days, vehicles)| {
+            drv.days = days.into_values().collect();
+            drv.vehicles = vehicles.into_values().rev().collect();
+            drv
+        })
+        .collect()
+}
+
+/// Result of loading a folder: merged drivers plus files that could not be read.
+#[derive(Serialize, Debug)]
+pub struct FolderData {
+    pub drivers: Vec<Driver>,
+    pub vehicle_files: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn collect_ddd(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_ddd(&p, out);
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ddd")) {
+            out.push(p);
+        }
+    }
+}
+
+/// Reads every .ddd file below `dir`. `parse_card_bytes` runs tachoparser in card mode.
+// shortcut: re-parses the whole folder on every load (fine for a few dozen files), add a SQLite cache when it gets slow.
+pub fn load_folder(
+    dir: &std::path::Path,
+    parse_card_bytes: impl Fn(&[u8]) -> Result<Value, String>,
+) -> FolderData {
+    let mut paths = Vec::new();
+    collect_ddd(dir, &mut paths);
+    paths.sort();
+    let (mut downloads, mut vehicle_files, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    for p in paths {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if is_vehicle_file(&bytes) {
+            vehicle_files.push(name);
+            continue;
+        }
+        match parse_card_bytes(&bytes) {
+            Ok(v) => match parse_card(&name, &v) {
+                Some(d) => downloads.push(d),
+                None => errors.push(format!("{name}: no driver identification found")),
+            },
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    FolderData { drivers: merge(downloads), vehicle_files, errors }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn card(card: &str, days: &[(&str, Vec<(u64, u64)>)]) -> Value {
+        let recs: Vec<Value> = days
+            .iter()
+            .map(|(date, ch)| {
+                json!({
+                    "activity_record_date": format!("{date}T00:00:00Z"),
+                    "activity_day_distance": 10,
+                    "activity_change_info": ch.iter().map(|(m, w)| json!({"minutes": m, "work_type": w, "card_present": true, "team": false, "driver": true})).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        json!({
+            "card_identification_and_driver_card_holder_identification_1": {
+                "card_identification": {"card_number": card, "card_expiry_date": "2030-01-01T00:00:00Z"},
+                "driver_card_holder_identification": {"card_holder_name": {"holder_surname": "Test", "holder_first_names": "T"}}
+            },
+            "card_driver_activity_1": {"decoded_activity_daily_records": recs},
+            "card_vehicles_used_1": {"card_vehicle_records": []}
+        })
+    }
+
+    #[test]
+    fn segments_end_at_next_change_and_merge_equal_neighbours() {
+        let ch = vec![
+            json!({"minutes": 0, "work_type": 0, "card_present": true, "team": false}),
+            json!({"minutes": 360, "work_type": 3, "card_present": true, "team": false}),
+            json!({"minutes": 400, "work_type": 3, "card_present": true, "team": false}),
+            json!({"minutes": 600, "work_type": 2, "card_present": true, "team": false}),
+        ];
+        let s = segments(&ch);
+        assert_eq!(s.len(), 3);
+        assert_eq!((s[1].start_min, s[1].end_min, s[1].activity), (360, 600, "driving"));
+        assert_eq!(s[2].end_min, 1440);
+    }
+
+    #[test]
+    fn newer_download_wins_for_overlapping_day() {
+        let old = card("C1", &[("2026-09-12", vec![(0, 0)]), ("2026-09-13", vec![(0, 0), (400, 3)])]);
+        let new = card("C1", &[("2026-09-13", vec![(0, 0), (400, 3), (900, 0)]), ("2026-09-14", vec![(0, 0)])]);
+        // order of import must not matter
+        let drivers = merge(vec![
+            parse_card("new.ddd", &new).unwrap(),
+            parse_card("old.ddd", &old).unwrap(),
+        ]);
+        assert_eq!(drivers.len(), 1);
+        let d = &drivers[0];
+        assert_eq!(d.days.len(), 3);
+        assert_eq!(d.days[1].segments.len(), 3, "2026-09-13 must come from the newer file");
+        assert_eq!(d.files.len(), 2);
+    }
+
+    #[test]
+    fn vehicle_file_detection() {
+        assert!(is_vehicle_file(&[0x76, 0x01]));
+        assert!(!is_vehicle_file(&[0x00, 0x02]));
+    }
+}
