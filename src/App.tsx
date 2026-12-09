@@ -3,9 +3,31 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import DayTimeline from "./components/DayTimeline";
 import MonthCalendar from "./components/MonthCalendar";
-import { ACTIVITY_LABEL, ACTIVITY_ORDER, Day, FolderData, fmtDate, fmtMin, minutesOf } from "./types";
+import {
+  ACTIVITY_LABEL,
+  ACTIVITY_ORDER,
+  CALIBRATION_TEXT,
+  COUNT_RULES,
+  Day,
+  FolderData,
+  VIOLATION_TEXT,
+  VehicleDay,
+  dateOf,
+  eventText,
+  fmtDate,
+  fmtMin,
+  fmtTime,
+  minutesOf,
+  toLocalDays,
+} from "./types";
 
-type View = "overview" | "calendar" | "day" | "vehicles";
+type Mode = "driver" | "vehicle";
+type View = "overview" | "calendar" | "day" | "violations" | "vehicles" | "events";
+
+const VIEWS: Record<Mode, [View, string][]> = {
+  driver: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["violations", "Přestupky"], ["vehicles", "Použitá vozidla"]],
+  vehicle: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["events", "Události"]],
+};
 
 async function loadFolder(path: string): Promise<FolderData> {
   if ("__TAURI_INTERNALS__" in window) return invoke<FolderData>("load_folder", { path });
@@ -15,16 +37,17 @@ async function loadFolder(path: string): Promise<FolderData> {
 
 function shiftMonth(month: string, delta: number): string {
   const [y, m] = month.split("-").map(Number);
-  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
-  return d.toISOString().slice(0, 7);
+  return new Date(Date.UTC(y, m - 1 + delta, 1)).toISOString().slice(0, 7);
 }
 
 export default function App() {
   const [folder, setFolder] = useState(localStorage.getItem("folder") ?? "");
+  const [local, setLocal] = useState(localStorage.getItem("utc") !== "1");
   const [data, setData] = useState<FolderData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [card, setCard] = useState("");
+  const [mode, setMode] = useState<Mode>("driver");
+  const [selected, setSelected] = useState("");
   const [view, setView] = useState<View>("overview");
   const [month, setMonth] = useState("");
   const [date, setDate] = useState("");
@@ -34,9 +57,7 @@ export default function App() {
     setLoading(true);
     setError("");
     try {
-      const d = await loadFolder(path);
-      setData(d);
-      if (!d.drivers.some((x) => x.card_number === card)) setCard(d.drivers[0]?.card_number ?? "");
+      setData(await loadFolder(path));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -56,21 +77,41 @@ export default function App() {
     reload(picked);
   }
 
-  const driver = data?.drivers.find((d) => d.card_number === card);
-  const days = useMemo(() => new Map((driver?.days ?? []).map((d) => [d.date, d] as [string, Day])), [driver]);
-  const lastDate = driver?.days.at(-1)?.date ?? "";
+  function select(m: Mode, id: string) {
+    setMode(m);
+    setSelected(id);
+    setMonth("");
+    setDate("");
+    if (!VIEWS[m].some(([v]) => v === view)) setView("overview");
+  }
+
+  const driver = mode === "driver" ? data?.drivers.find((d) => d.card_number === selected) ?? data?.drivers[0] : undefined;
+  const vehicle = mode === "vehicle" ? data?.vehicles.find((v) => v.vin === selected) ?? data?.vehicles[0] : undefined;
+  const rawDays: Day[] = driver?.days ?? vehicle?.days ?? [];
+  const dayList = useMemo(() => (local ? toLocalDays(rawDays) : rawDays), [rawDays, local]);
+  const days = useMemo(() => new Map(dayList.map((d) => [d.date, d] as [string, Day])), [dayList]);
+  const violationDates = useMemo(() => new Set((driver?.violations ?? []).map((v) => dateOf(v.at, local))), [driver, local]);
+
+  // open on the last day with any activity, not the stub left over from the UTC-to-local cut
+  const lastDate = (dayList.findLast((d) => d.segments.some((s) => s.activity !== "rest")) ?? dayList.at(-1))?.date ?? "";
   const shownMonth = month || lastDate.slice(0, 7);
   const shownDate = date || lastDate;
   const day = days.get(shownDate);
 
   function stepDay(delta: number) {
-    const list = driver?.days ?? [];
-    const i = list.findIndex((d) => d.date === shownDate);
-    const next = list[i + delta];
+    const i = dayList.findIndex((d) => d.date === shownDate);
+    const next = dayList[i + delta];
     if (next) setDate(next.date);
   }
 
-  const last28 = (driver?.days ?? []).slice(-28);
+  function openDay(d: string) {
+    setDate(d);
+    setMonth(d.slice(0, 7));
+    setView("day");
+  }
+
+  const hasAny = !!data && (data.drivers.length > 0 || data.vehicles.length > 0);
+  const current = mode === "driver" ? driver?.card_number : vehicle?.vin;
 
   return (
     <div className="app">
@@ -81,130 +122,254 @@ export default function App() {
           {loading ? "Načítám…" : "Znovu načíst"}
         </button>
         <span className="folder" title={folder}>{folder || "Není vybraná žádná složka"}</span>
-        {data && data.drivers.length > 0 && (
-          <label>
-            Řidič{" "}
-            <select value={card} onChange={(e) => { setCard(e.target.value); setMonth(""); setDate(""); }}>
-              {data.drivers.map((d) => (
-                <option key={d.card_number} value={d.card_number}>
-                  {d.first_names} {d.surname} ({d.card_number})
-                </option>
-              ))}
-            </select>
-          </label>
+        {hasAny && (
+          <select
+            value={`${mode}:${current ?? ""}`}
+            onChange={(e) => {
+              const [m, id] = e.target.value.split(/:(.*)/s);
+              select(m as Mode, id);
+            }}
+          >
+            {data!.drivers.length > 0 && (
+              <optgroup label="Řidiči">
+                {data!.drivers.map((d) => (
+                  <option key={d.card_number} value={`driver:${d.card_number}`}>
+                    {d.first_names} {d.surname}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {data!.vehicles.length > 0 && (
+              <optgroup label="Vozidla">
+                {data!.vehicles.map((v) => (
+                  <option key={v.vin} value={`vehicle:${v.vin}`}>
+                    {v.registration || v.vin}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
         )}
+        <select
+          value={local ? "local" : "utc"}
+          onChange={(e) => {
+            const l = e.target.value === "local";
+            localStorage.setItem("utc", l ? "0" : "1");
+            setLocal(l);
+            setDate("");
+          }}
+          title="Časové pásmo"
+        >
+          <option value="local">Místní čas</option>
+          <option value="utc">UTC</option>
+        </select>
       </header>
 
       {error && <p className="error">{error}</p>}
 
-      {driver && (
-        <>
-          <nav>
-            {(["overview", "calendar", "day", "vehicles"] as View[]).map((v) => (
-              <button key={v} className={view === v ? "active" : ""} onClick={() => setView(v)}>
-                {{ overview: "Přehled", calendar: "Kalendář", day: "Den", vehicles: "Vozidla" }[v]}
-              </button>
-            ))}
-            <span className="note">Časy jsou v UTC, jak je ukládá tachograf.</span>
-          </nav>
+      {(driver || vehicle) && (
+        <nav>
+          {VIEWS[mode].map(([v, label]) => (
+            <button key={v} className={view === v ? "active" : ""} onClick={() => setView(v)}>
+              {label}
+              {v === "violations" && driver && driver.violations.length > 0 && ` (${driver.violations.length})`}
+            </button>
+          ))}
+        </nav>
+      )}
 
-          {view === "overview" && (
-            <section className="overview">
-              <div className="cards">
-                <div><span>Řidič</span>{driver.first_names} {driver.surname}</div>
-                <div><span>Číslo karty</span>{driver.card_number}</div>
-                <div><span>Platnost karty do</span>{fmtDate(driver.card_expiry)}</div>
-                <div><span>Data od – do</span>{fmtDate(driver.days[0]?.date)} – {fmtDate(lastDate)}</div>
-                <div><span>Dny se záznamem</span>{driver.days.length}</div>
-                <div><span>Ujeto celkem</span>{driver.days.reduce((s, d) => s + d.distance_km, 0)} km</div>
-                <div><span>Řízení za posledních 28 záznamů</span>{fmtMin(last28.reduce((s, d) => s + minutesOf(d, "driving"), 0))} h</div>
-              </div>
-              <h3>Načtené soubory karty ({driver.files.length})</h3>
-              <ul>{driver.files.map((f) => <li key={f}>{f}</li>)}</ul>
-              {data!.vehicle_files.length > 0 && (
-                <p className="note">Souborů z vozidel: {data!.vehicle_files.length} (zobrazení vozidel přijde v další verzi).</p>
-              )}
-              {data!.errors.length > 0 && (
-                <>
-                  <h3>Soubory, které se nepodařilo přečíst</h3>
-                  <ul className="error">{data!.errors.map((e) => <li key={e}>{e}</li>)}</ul>
-                </>
-              )}
-            </section>
-          )}
+      {driver && view === "overview" && (
+        <section className="overview">
+          <div className="cards">
+            <div><span>Řidič</span>{driver.first_names} {driver.surname}</div>
+            <div><span>Číslo karty</span>{driver.card_number}</div>
+            <div><span>Platnost karty do</span>{fmtDate(driver.card_expiry)}</div>
+            <div><span>Data od – do</span>{fmtDate(dayList[0]?.date)} – {fmtDate(lastDate)}</div>
+            <div><span>Dny se záznamem</span>{driver.days.length}</div>
+            <div><span>Ujeto celkem</span>{driver.days.reduce((s, d) => s + d.distance_km, 0)} km</div>
+            <div><span>Přestupky</span>{driver.violations.length}</div>
+          </div>
+          <h3>Načtené soubory karty ({driver.files.length})</h3>
+          <ul>{driver.files.map((f) => <li key={f}>{f}</li>)}</ul>
+        </section>
+      )}
 
-          {view === "calendar" && (
-            <section>
-              <div className="toolbar">
-                <button onClick={() => setMonth(shiftMonth(shownMonth, -1))}>‹</button>
-                <strong>{shownMonth.slice(5)}/{shownMonth.slice(0, 4)}</strong>
-                <button onClick={() => setMonth(shiftMonth(shownMonth, 1))}>›</button>
-              </div>
-              <MonthCalendar month={shownMonth} days={days} onPick={(d) => { setDate(d); setView("day"); }} />
-            </section>
-          )}
+      {vehicle && view === "overview" && (
+        <section className="overview">
+          <div className="cards">
+            <div><span>SPZ</span>{vehicle.registration}</div>
+            <div><span>VIN</span>{vehicle.vin}</div>
+            <div><span>Tachograf</span>{vehicle.vu_manufacturer}</div>
+            <div><span>Vyroben</span>{fmtDate(vehicle.vu_manufactured)}</div>
+            <div><span>Data od – do</span>{fmtDate(dayList[0]?.date)} – {fmtDate(lastDate)}</div>
+            <div><span>Najeto v datech</span>{Math.max(0, (vehicle.days.at(-1)?.odometer_midnight ?? 0) - (vehicle.days[0]?.odometer_midnight ?? 0))} km</div>
+            <div><span>Události a poruchy</span>{vehicle.events.length}</div>
+          </div>
+          <h3>Kalibrace</h3>
+          <table className="list">
+            <thead><tr><th>Datum</th><th>Účel</th><th>Dílna</th><th>Stav km</th></tr></thead>
+            <tbody>
+              {vehicle.calibrations.map((c, i) => (
+                <tr key={i}>
+                  <td>{fmtTime(c.time, local)}</td>
+                  <td>{CALIBRATION_TEXT[c.purpose] ?? c.purpose}</td>
+                  <td>{c.workshop}</td>
+                  <td>{c.odometer ?? ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <h3>Načtené soubory vozidla ({vehicle.files.length})</h3>
+          <ul>{vehicle.files.map((f) => <li key={f}>{f}</li>)}</ul>
+        </section>
+      )}
 
-          {view === "day" && (
-            <section>
-              <div className="toolbar">
-                <button onClick={() => stepDay(-1)}>‹</button>
-                <strong>{fmtDate(shownDate)}</strong>
-                <button onClick={() => stepDay(1)}>›</button>
-                {day && <span>{day.distance_km} km</span>}
-              </div>
-              {day ? (
-                <>
-                  <DayTimeline day={day} />
-                  <div className="totals">
-                    {ACTIVITY_ORDER.map((a) => (
-                      <div key={a} className={`total ${a}`}>
-                        <span>{ACTIVITY_LABEL[a]}</span>
-                        {fmtMin(minutesOf(day, a))} h
-                      </div>
-                    ))}
+      {(driver || vehicle) && view === "calendar" && (
+        <section>
+          <div className="toolbar">
+            <button onClick={() => setMonth(shiftMonth(shownMonth, -1))}>‹</button>
+            <strong>{shownMonth.slice(5)}/{shownMonth.slice(0, 4)}</strong>
+            <button onClick={() => setMonth(shiftMonth(shownMonth, 1))}>›</button>
+          </div>
+          <MonthCalendar month={shownMonth} days={days} onPick={openDay} marked={violationDates} />
+        </section>
+      )}
+
+      {(driver || vehicle) && view === "day" && (
+        <section>
+          <div className="toolbar">
+            <button onClick={() => stepDay(-1)}>‹</button>
+            <strong>{fmtDate(shownDate)}</strong>
+            <button onClick={() => stepDay(1)}>›</button>
+            {day && driver && <span>{day.distance_km} km</span>}
+            {vehicle && <span className="note">Řidičský slot tachografu</span>}
+          </div>
+          {day ? (
+            <>
+              <DayTimeline day={day} />
+              <div className="totals">
+                {ACTIVITY_ORDER.map((a) => (
+                  <div key={a} className={`total ${a}`}>
+                    <span>{ACTIVITY_LABEL[a]}</span>
+                    {fmtMin(minutesOf(day, a))} h
                   </div>
+                ))}
+              </div>
+              {driver && driver.violations.filter((v) => dateOf(v.at, local) === shownDate).map((v, i) => (
+                <p key={i} className="error">● {VIOLATION_TEXT[v.rule] ?? v.rule}</p>
+              ))}
+              {vehicle && (day as VehicleDay).sessions?.length > 0 && (
+                <>
+                  <h3>Karty vložené do vozidla</h3>
                   <table className="list">
-                    <thead><tr><th>Od</th><th>Do</th><th>Činnost</th><th>Délka</th><th>Karta</th></tr></thead>
+                    <thead><tr><th>Řidič</th><th>Slot</th><th>Vložena</th><th>Vytažena</th><th>Km</th></tr></thead>
                     <tbody>
-                      {day.segments.map((s, i) => (
+                      {(day as VehicleDay).sessions.map((s, i) => (
                         <tr key={i}>
-                          <td>{fmtMin(s.start_min)}</td>
-                          <td>{fmtMin(s.end_min)}</td>
-                          <td>{ACTIVITY_LABEL[s.activity]}{s.team && s.card_present ? " (posádka)" : ""}</td>
-                          <td>{fmtMin(s.end_min - s.start_min)}</td>
-                          <td>{s.card_present ? "vložena" : "nevložena"}</td>
+                          <td>{s.name || s.card_number}</td>
+                          <td>{s.slot === 0 ? "řidič" : "spolujezdec"}</td>
+                          <td>{fmtTime(s.inserted, local)}</td>
+                          <td>{fmtTime(s.withdrawn, local)}</td>
+                          <td>{Math.max(0, s.km_withdrawn - s.km_inserted)}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </>
-              ) : (
-                <p>Pro tento den není záznam.</p>
               )}
-            </section>
-          )}
-
-          {view === "vehicles" && (
-            <section>
               <table className="list">
-                <thead><tr><th>SPZ</th><th>Od</th><th>Do</th><th>Km</th></tr></thead>
+                <thead><tr><th>Od</th><th>Do</th><th>Činnost</th><th>Délka</th><th>Karta</th></tr></thead>
                 <tbody>
-                  {driver.vehicles.map((v, i) => (
+                  {day.segments.map((s, i) => (
                     <tr key={i}>
-                      <td>{v.registration}</td>
-                      <td>{v.first_use.slice(0, 16).replace("T", " ")}</td>
-                      <td>{v.last_use.slice(0, 16).replace("T", " ")}</td>
-                      <td>{Math.max(0, v.odometer_end - v.odometer_begin)}</td>
+                      <td>{fmtMin(s.start_min)}</td>
+                      <td>{fmtMin(s.end_min)}</td>
+                      <td>{ACTIVITY_LABEL[s.activity]}{s.team && s.card_present ? " (posádka)" : ""}</td>
+                      <td>{fmtMin(s.end_min - s.start_min)}</td>
+                      <td>{s.card_present ? "vložena" : "nevložena"}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-            </section>
+            </>
+          ) : (
+            <p>Pro tento den není záznam.</p>
           )}
+        </section>
+      )}
+
+      {driver && view === "violations" && (
+        <section>
+          <p className="note">
+            Informativní výpočet podle nařízení (ES) 561/2006. Nezohledňuje trajekt nebo vlak, výjimky ani posádku
+            dvou řidičů; dny bez záznamu na kartě se počítají jako odpočinek.
+          </p>
+          {driver.violations.length === 0 ? (
+            <p>Žádné přestupky.</p>
+          ) : (
+            <table className="list">
+              <thead><tr><th>Kdy</th><th>Pravidlo</th><th>Skutečnost</th><th>Limit</th><th></th></tr></thead>
+              <tbody>
+                {driver.violations.map((v, i) => (
+                  <tr key={i}>
+                    <td>{fmtTime(v.at, local)}</td>
+                    <td>{VIOLATION_TEXT[v.rule] ?? v.rule}</td>
+                    <td>{COUNT_RULES.has(v.rule) ? `${v.value_min}×` : v.value_min > 0 ? `${fmtMin(v.value_min)} h` : ""}</td>
+                    <td>{COUNT_RULES.has(v.rule) ? `${v.limit_min}×` : `${fmtMin(v.limit_min)} h`}</td>
+                    <td><button onClick={() => openDay(dateOf(v.at, local))}>Ukázat den</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      )}
+
+      {driver && view === "vehicles" && (
+        <section>
+          <table className="list">
+            <thead><tr><th>SPZ</th><th>Od</th><th>Do</th><th>Km</th></tr></thead>
+            <tbody>
+              {driver.vehicles.map((v, i) => (
+                <tr key={i}>
+                  <td>{v.registration}</td>
+                  <td>{fmtTime(v.first_use, local)}</td>
+                  <td>{fmtTime(v.last_use, local)}</td>
+                  <td>{Math.max(0, v.odometer_end - v.odometer_begin)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {vehicle && view === "events" && (
+        <section>
+          <table className="list">
+            <thead><tr><th>Začátek</th><th>Konec</th><th>Událost</th><th>Karta</th><th>Max. rychlost</th></tr></thead>
+            <tbody>
+              {vehicle.events.map((e, i) => (
+                <tr key={i}>
+                  <td>{fmtTime(e.begin, local)}</td>
+                  <td>{fmtTime(e.end, local)}</td>
+                  <td>{eventText(e.code)}</td>
+                  <td>{e.card_number}</td>
+                  <td>{e.max_speed != null ? `${e.max_speed} km/h` : ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {data && data.errors.length > 0 && view === "overview" && (
+        <>
+          <h3>Soubory, které se nepodařilo přečíst</h3>
+          <ul className="error">{data.errors.map((e) => <li key={e}>{e}</li>)}</ul>
         </>
       )}
 
-      {data && data.drivers.length === 0 && <p>Ve složce nejsou žádné soubory z karty řidiče.</p>}
+      {data && !hasAny && <p>Ve složce nejsou žádné soubory .ddd.</p>}
     </div>
   );
 }

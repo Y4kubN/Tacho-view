@@ -4,6 +4,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod rules;
+pub mod vehicle;
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Segment {
     pub start_min: u16,
@@ -40,6 +43,7 @@ pub struct Driver {
     pub days: Vec<Day>,
     pub vehicles: Vec<VehicleUse>,
     pub files: Vec<String>,
+    pub violations: Vec<rules::Violation>,
 }
 
 /// One parsed card download.
@@ -54,7 +58,7 @@ pub fn is_vehicle_file(bytes: &[u8]) -> bool {
     bytes.first() == Some(&0x76)
 }
 
-fn s(v: &Value, path: &[&str]) -> String {
+pub(crate) fn s(v: &Value, path: &[&str]) -> String {
     let mut cur = v;
     for p in path {
         cur = &cur[*p];
@@ -160,6 +164,7 @@ pub fn parse_card(file: &str, v: &Value) -> Option<CardDownload> {
             days,
             vehicles,
             files: vec![file.to_string()],
+            violations: Vec::new(),
         },
     })
 }
@@ -196,6 +201,7 @@ pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
         .map(|(mut drv, days, vehicles)| {
             drv.days = days.into_values().collect();
             drv.vehicles = vehicles.into_values().rev().collect();
+            drv.violations = rules::check(&drv.days);
             drv
         })
         .collect()
@@ -205,7 +211,7 @@ pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
 #[derive(Serialize, Debug)]
 pub struct FolderData {
     pub drivers: Vec<Driver>,
-    pub vehicle_files: Vec<String>,
+    pub vehicles: Vec<vehicle::Vehicle>,
     pub errors: Vec<String>,
 }
 
@@ -221,16 +227,16 @@ fn collect_ddd(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Reads every .ddd file below `dir`. `parse_card_bytes` runs tachoparser in card mode.
+/// Reads every .ddd file below `dir`. `parse(bytes, is_vehicle)` runs tachoparser in `-vu` or `-card` mode.
 // shortcut: re-parses the whole folder on every load (fine for a few dozen files), add a SQLite cache when it gets slow.
 pub fn load_folder(
     dir: &std::path::Path,
-    parse_card_bytes: impl Fn(&[u8]) -> Result<Value, String>,
+    parse: impl Fn(&[u8], bool) -> Result<Value, String>,
 ) -> FolderData {
     let mut paths = Vec::new();
     collect_ddd(dir, &mut paths);
     paths.sort();
-    let (mut downloads, mut vehicle_files, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut downloads, mut vehicles, mut errors) = (Vec::new(), Vec::new(), Vec::new());
     for p in paths {
         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let bytes = match std::fs::read(&p) {
@@ -241,10 +247,16 @@ pub fn load_folder(
             }
         };
         if is_vehicle_file(&bytes) {
-            vehicle_files.push(name);
+            match parse(&bytes, true) {
+                Ok(v) => match vehicle::parse_vehicle(&name, &v) {
+                    Some(x) => vehicles.push(x),
+                    None => errors.push(format!("{name}: no vehicle identification found")),
+                },
+                Err(e) => errors.push(format!("{name}: {e}")),
+            }
             continue;
         }
-        match parse_card_bytes(&bytes) {
+        match parse(&bytes, false) {
             Ok(v) => match parse_card(&name, &v) {
                 Some(d) => downloads.push(d),
                 None => errors.push(format!("{name}: no driver identification found")),
@@ -252,7 +264,7 @@ pub fn load_folder(
             Err(e) => errors.push(format!("{name}: {e}")),
         }
     }
-    FolderData { drivers: merge(downloads), vehicle_files, errors }
+    FolderData { drivers: merge(downloads), vehicles: vehicle::merge_vehicles(vehicles), errors }
 }
 
 #[cfg(test)]
