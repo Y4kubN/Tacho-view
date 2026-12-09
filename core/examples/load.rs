@@ -17,11 +17,12 @@ fn main() {
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
         serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
     });
-    for d in &data.drivers {
+    // no card numbers in the output: it is personal data
+    for (i, d) in data.drivers.iter().enumerate() {
         let driving: u32 = d.days.iter().flat_map(|x| &x.segments).filter(|s| s.activity == "driving").map(|s| (s.end_min - s.start_min) as u32).sum();
         println!(
-            "driver card ...{} files={} days={} first={} last={} vehicles={} driving_h={} violations={:?}",
-            &d.card_number[d.card_number.len().saturating_sub(4)..],
+            "driver #{} files={} days={} first={} last={} vehicles={} driving_h={} violations={:?}",
+            i + 1,
             d.files.len(),
             d.days.len(),
             d.days.first().map(|x| x.date.as_str()).unwrap_or(""),
