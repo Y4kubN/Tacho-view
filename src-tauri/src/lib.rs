@@ -9,9 +9,9 @@ fn parser_path() -> Result<PathBuf, String> {
     Ok(dir.join(format!("dddparser{}", std::env::consts::EXE_SUFFIX)))
 }
 
-fn run_parser(parser: &Path, bytes: &[u8]) -> Result<serde_json::Value, String> {
+fn run_parser(parser: &Path, bytes: &[u8], vu: bool) -> Result<serde_json::Value, String> {
     let mut cmd = Command::new(parser);
-    cmd.arg("-card").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.arg(if vu { "-vu" } else { "-card" }).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -32,7 +32,7 @@ fn run_parser(parser: &Path, bytes: &[u8]) -> Result<serde_json::Value, String> 
 async fn load_folder(path: String) -> Result<tacho_core::FolderData, String> {
     let parser = parser_path()?;
     tauri::async_runtime::spawn_blocking(move || {
-        tacho_core::load_folder(Path::new(&path), |b| run_parser(&parser, b))
+        tacho_core::load_folder(Path::new(&path), |b, vu| run_parser(&parser, b, vu))
     })
     .await
     .map_err(|e| e.to_string())

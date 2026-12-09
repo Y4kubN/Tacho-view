@@ -6,10 +6,12 @@ interface Props {
   month: string; // YYYY-MM
   days: Map<string, Day>;
   onPick: (date: string) => void;
+  /** dates with a violation */
+  marked?: Set<string>;
 }
 
 /** Month grid with driving time per day and per week (weeks start on Monday). */
-export default function MonthCalendar({ month, days, onPick }: Props) {
+export default function MonthCalendar({ month, days, onPick, marked }: Props) {
   const [y, m] = month.split("-").map(Number);
   const first = new Date(Date.UTC(y, m - 1, 1));
   const start = new Date(first);
@@ -49,7 +51,10 @@ export default function MonthCalendar({ month, days, onPick }: Props) {
                     className={`${inMonth ? "" : "other"} ${day ? "has-data" : ""} ${driving ? "drove" : ""}`}
                     onClick={() => day && onPick(d)}
                   >
-                    <div className="dnum">{Number(d.slice(8))}</div>
+                    <div className="dnum">
+                      {Number(d.slice(8))}
+                      {marked?.has(d) && <span className="mark" title="Přestupek">●</span>}
+                    </div>
                     {driving > 0 && <div className="drive">{fmtMin(driving)} h</div>}
                     {day && day.distance_km > 0 && <div className="km">{day.distance_km} km</div>}
                   </td>
