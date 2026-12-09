@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+src-tauri/gen/
+src-tauri/binaries/
+public/dev-data.json
+# personal tachograph data must never be committed
+*.ddd
+*.DDD
