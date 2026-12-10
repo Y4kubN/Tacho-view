@@ -14,6 +14,7 @@ import {
   CALIBRATION_TEXT,
   COUNT_RULES,
   Day,
+  SEVERITY_TEXT,
   FolderData,
   VIOLATION_TEXT,
   VehicleDay,
@@ -261,7 +262,19 @@ export default function App() {
             <div><span>Data od – do</span>{fmtDate(dayList[0]?.date)} – {fmtDate(lastDate)}</div>
             <div><span>Dny se záznamem</span>{driver.days.length}</div>
             <div><span>Ujeto celkem</span>{driver.days.reduce((s, d) => s + d.distance_km, 0)} km</div>
-            <div><span>Přestupky</span>{driver.violations.length}</div>
+            <div>
+              <span>Přestupky</span>
+              {driver.violations.length}
+              {driver.violations.length > 0 && (
+                <small className="note">
+                  {(["MSI", "VSI", "SI", "MI"] as const)
+                    .map((s) => [s, driver.violations.filter((v) => v.severity === s).length] as const)
+                    .filter(([, n]) => n > 0)
+                    .map(([s, n]) => `${n}× ${SEVERITY_TEXT[s]}`)
+                    .join(", ")}
+                </small>
+              )}
+            </div>
           </div>
           <h3>Načtené soubory karty ({driver.files.length})</h3>
           <ul>{driver.files.map((f) => <li key={f}>{f}</li>)}</ul>
@@ -427,18 +440,20 @@ export default function App() {
         <section>
           <p className="note">
             Informativní výpočet podle nařízení (ES) 561/2006. Nezohledňuje trajekt nebo vlak, výjimky ani posádku
-            dvou řidičů; dny bez záznamu na kartě se počítají jako odpočinek.
+            dvou řidičů; dny bez záznamu na kartě se počítají jako odpočinek. Vážnost podle přílohy III směrnice
+            2006/22/ES (MI menší, SI závažný, VSI velmi závažný, MSI nejzávažnější).
           </p>
           {driver.violations.length === 0 ? (
             <p>Žádné přestupky.</p>
           ) : (
             <table className="list">
-              <thead><tr><th>Kdy</th><th>Pravidlo</th><th>Skutečnost</th><th>Limit</th><th></th></tr></thead>
+              <thead><tr><th>Kdy</th><th>Pravidlo</th><th>Vážnost</th><th>Skutečnost</th><th>Limit</th><th></th></tr></thead>
               <tbody>
                 {driver.violations.map((v, i) => (
                   <tr key={i}>
                     <td>{fmtTime(v.at, local)}</td>
                     <td>{VIOLATION_TEXT[v.rule] ?? v.rule}</td>
+                    <td>{v.severity && <span className={`sev ${v.severity}`} title={SEVERITY_TEXT[v.severity]}>{v.severity} · {SEVERITY_TEXT[v.severity]}</span>}</td>
                     <td>{COUNT_RULES.has(v.rule) ? `${v.value_min}×` : v.value_min > 0 ? `${fmtMin(v.value_min)} h` : ""}</td>
                     <td>{COUNT_RULES.has(v.rule) ? `${v.limit_min}×` : `${fmtMin(v.limit_min)} h`}</td>
                     <td><button onClick={() => openDay(dateOf(v.at, local))}>Ukázat den</button></td>

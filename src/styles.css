@@ -86,3 +86,9 @@ nav .spacer { flex: 1; }
 }
 .print-only { display: none; }
 @media print { .print-only { display: block; font-size: 18px; } }
+.sev { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; border: 1px solid; white-space: nowrap; }
+.sev.MI { color: var(--muted); }
+.sev.SI { color: var(--work); }
+.sev.VSI { color: var(--danger); }
+.sev.MSI { color: #fff; background: #b91c1c; border-color: #b91c1c; }
+.cards small.note { display: block; margin: 4px 0 0; }

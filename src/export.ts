@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
-  CALIBRATION_TEXT, COUNT_RULES, Day, Driver, VIOLATION_TEXT, Vehicle, countryName, eventText, fmtTime, minutesOf,
+  CALIBRATION_TEXT, COUNT_RULES, Day, SEVERITY_TEXT, Driver, VIOLATION_TEXT, Vehicle, countryName, eventText, fmtTime, minutesOf,
 } from "./types";
 
 type Cell = string | number;
@@ -33,10 +33,11 @@ export function buildSheets(driver: Driver | undefined, vehicle: Vehicle | undef
     sheets.push({
       name: "Přestupky",
       rows: [
-        ["Kdy", "Pravidlo", "Skutečnost", "Limit"],
-        ...driver.violations.map((v) => COUNT_RULES.has(v.rule)
-          ? [fmtTime(v.at, local), VIOLATION_TEXT[v.rule] ?? v.rule, v.value_min, v.limit_min]
-          : [fmtTime(v.at, local), VIOLATION_TEXT[v.rule] ?? v.rule, hours(v.value_min), hours(v.limit_min)]),
+        ["Kdy", "Pravidlo", "Vážnost", "Skutečnost", "Limit"],
+        ...driver.violations.map((v) => {
+          const head = [fmtTime(v.at, local), VIOLATION_TEXT[v.rule] ?? v.rule, v.severity ? `${v.severity} (${SEVERITY_TEXT[v.severity]})` : ""];
+          return COUNT_RULES.has(v.rule) ? [...head, v.value_min, v.limit_min] : [...head, hours(v.value_min), hours(v.limit_min)];
+        }),
       ],
     });
     sheets.push({
