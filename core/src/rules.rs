@@ -44,7 +44,7 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -62,7 +62,7 @@ fn fmt(min: i64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", r / 60, r % 60)
 }
 
-fn day_index(date: &str) -> Option<i64> {
+pub(crate) fn day_index(date: &str) -> Option<i64> {
     let p: Vec<i64> = date.split('-').map(|x| x.parse().ok()).collect::<Option<_>>()?;
     Some(days_from_civil(*p.first()?, *p.get(1)?, *p.get(2)?))
 }

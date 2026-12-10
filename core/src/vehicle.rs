@@ -1,6 +1,6 @@
 //! Vehicle unit (VU) downloads: tachoparser `-vu` JSON to merged per-vehicle history.
 
-use crate::{s, segments, Day};
+use crate::{coverage_gaps, range_of, s, segments, Day, Gap};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -52,6 +52,11 @@ pub struct Vehicle {
     pub events: Vec<VuEvent>,
     pub calibrations: Vec<Calibration>,
     pub files: Vec<String>,
+    /// Newest download time over all files (ISO, UTC).
+    pub last_download: String,
+    pub gaps: Vec<Gap>,
+    #[serde(skip)]
+    pub ranges: Vec<(String, String)>,
 }
 
 fn arr(v: &Value) -> &[Value] {
@@ -75,7 +80,7 @@ pub fn parse_vehicle(file: &str, v: &Value) -> Option<Vehicle> {
     if vin.is_empty() {
         return None;
     }
-    let days = arr(&v["vu_activities_1"])
+    let days: Vec<VehicleDay> = arr(&v["vu_activities_1"])
         .iter()
         .filter_map(|a| {
             let date = a["time_real"].as_str()?.get(..10)?.to_string();
@@ -125,11 +130,16 @@ pub fn parse_vehicle(file: &str, v: &Value) -> Option<Vehicle> {
         calibrations.extend(arr(&t["vu_calibration_data"]["vu_calibration_records"]).iter().map(|r| Calibration {
             purpose: r["calibration_purpose"].as_u64().unwrap_or(0),
             workshop: s(r, &["workshop_name"]),
-            time: s(r, &["new_time_value"]) + &s(r, &["old_time_value"]),
+            // a time adjustment record carries both values; the new one is the calibration time
+            time: Some(s(r, &["new_time_value"])).filter(|t| !t.is_empty() && !t.starts_with("1970")).unwrap_or_else(|| s(r, &["old_time_value"])),
             odometer: r["new_odometer_value"].as_u64(),
         }));
     }
+    let ranges = range_of(days.iter().map(|d| &d.day.date));
     Some(Vehicle {
+        last_download: s(o, &["current_date_time"]),
+        gaps: Vec::new(),
+        ranges,
         vin,
         registration: s(o, &["vehicle_registration_identification", "vehicle_registration_number"]),
         vu_manufacturer,
@@ -158,8 +168,10 @@ pub fn merge_vehicles(mut list: Vec<Vehicle>) -> Vec<Vehicle> {
         for f in &v.files {
             if !e.0.files.contains(f) {
                 e.0.files.push(f.clone());
+                e.0.ranges.extend(v.ranges.iter().cloned());
             }
         }
+        e.0.last_download = e.0.last_download.clone().max(v.last_download.clone());
         for d in v.days {
             e.1.insert(d.day.date.clone(), d);
         }
@@ -174,8 +186,14 @@ pub fn merge_vehicles(mut list: Vec<Vehicle>) -> Vec<Vehicle> {
         .into_values()
         .map(|(mut v, days, events, cals)| {
             v.days = days.into_values().collect();
+            // the VU records only the midnight odometer, so a day's distance is the difference to the next day
+            let next: Vec<u64> = v.days.iter().skip(1).map(|d| d.odometer_midnight).collect();
+            for (d, n) in v.days.iter_mut().zip(next) {
+                d.day.distance_km = n.saturating_sub(d.odometer_midnight) as u32;
+            }
             v.events = events.into_values().rev().collect();
             v.calibrations = cals.into_values().rev().collect();
+            v.gaps = coverage_gaps(&v.ranges);
             v
         })
         .collect()
@@ -211,6 +229,7 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].days.len(), 3);
         assert_eq!(v[0].days[1].odometer_midnight, 160, "newer download wins");
+        assert_eq!(v[0].days[1].day.distance_km, 40, "km from midnight odometer difference");
         assert_eq!(v[0].days[0].day.segments.len(), 2, "co-driver change must not split the driver lane");
         assert_eq!(v[0].events.len(), 1, "same event from two files counted once");
     }

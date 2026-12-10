@@ -62,3 +62,27 @@ nav { display: flex; gap: 8px; align-items: center; margin: 16px 0; }
 .calendar .mark { color: var(--danger); margin-left: 6px; }
 h3 { font-size: 15px; margin: 20px 0 8px; }
 header .version { color: var(--muted); font-size: 12px; font-weight: normal; }
+.chart { margin: 0 0 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; max-width: 720px; }
+.chart figcaption { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+.chart svg { width: 100%; display: block; }
+.chart .grid { stroke: var(--line); }
+.chart .tick { font-size: 11px; fill: var(--muted); }
+.chart .mbar { fill: var(--driving); }
+.chart rect:hover + text, .chart g:hover .mbar { opacity: 0.8; }
+.notices { list-style: none; padding: 0; margin: 0 0 16px; display: grid; gap: 6px; }
+.notices li { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--muted); border-radius: 6px; padding: 8px 12px; }
+.notices li.warn { border-left-color: var(--work); }
+.notices li.bad { border-left-color: var(--danger); }
+.notices li::before { content: "ℹ "; }
+.notices li.warn::before { content: "⚠ "; }
+.notices li.bad::before { content: "⛔ "; }
+.update { display: flex; gap: 12px; align-items: center; background: #172036; border: 1px solid var(--driving); border-radius: 6px; padding: 8px 12px; margin-top: 12px; }
+nav .spacer { flex: 1; }
+@media print {
+  :root { color-scheme: light; --bg: #fff; --panel: #fff; --line: #bbb; --text: #000; --muted: #444; }
+  header, nav, .update, button { display: none !important; }
+  .app { padding: 0; }
+  .calendar td.drove { background: #e8eefc; }
+}
+.print-only { display: none; }
+@media print { .print-only { display: block; font-size: 18px; } }

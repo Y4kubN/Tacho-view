@@ -51,26 +51,60 @@ jobs:
       - name: Build dddparser sidecar
         shell: bash
         run: scripts/build-dddparser.sh ${{ matrix.target }}
-      - run: npx tauri build --target ${{ matrix.target }}
+      - name: Build installers
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          # without the signing secret (e.g. before it is set up) build installers without update packages
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            npx tauri build --target ${{ matrix.target }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          else
+            npx tauri build --target ${{ matrix.target }}
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: tacho-viewer-${{ matrix.target }}
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe*
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.tar.gz*
       - id: version
         if: github.event_name == 'push'
         shell: bash
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Attach installers to the GitHub release
-        # every merge to main becomes a downloadable pre-release
+        # every merge to main becomes a release; the newest one is what the in-app updater offers
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
           name: Tacho Viewer ${{ steps.version.outputs.version }} (sestavení ${{ github.run_number }})
-          prerelease: true
+          make_latest: true
           files: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe*
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.tar.gz*
+
+  updater-manifest:
+    # latest.json tells installed apps which version is newest and where its signed package is
+    needs: installers
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Write latest.json
+        id: manifest
+        run: python3 scripts/updater_manifest.py artifacts "https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}" > latest.json && echo "ok=$(test -s latest.json && echo yes)" >> "$GITHUB_OUTPUT"
+      - if: steps.manifest.outputs.ok == 'yes'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          files: latest.json
