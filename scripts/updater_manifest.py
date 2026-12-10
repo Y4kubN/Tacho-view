@@ -18,9 +18,7 @@ for sig in root.rglob("*.sig"):
     if package.name.endswith(".exe"):
         platforms["windows-x86_64"] = entry
     elif package.name.endswith(".app.tar.gz"):
-        # one Intel build serves Apple Silicon too (Rosetta)
-        platforms["darwin-x86_64"] = entry
-        platforms["darwin-aarch64"] = entry
+        platforms["darwin-aarch64" if "aarch64" in package.name else "darwin-x86_64"] = entry
 if platforms:
     print(json.dumps({
         "version": version,

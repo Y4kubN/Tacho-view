@@ -28,10 +28,11 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          # one Intel build for all Macs (runs on Apple Silicon via Rosetta): hosted arm64 runners were never acquired
-          # shortcut: no native Apple Silicon build, add a macos-latest/aarch64 entry once arm64 runners are picked up
           - os: macos-15-intel
             target: x86_64-apple-darwin
+          # hosted arm64 runners were never acquired, so Apple Silicon is cross-compiled on the Intel runner (not run in CI)
+          - os: macos-15-intel
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -63,6 +64,13 @@ jobs:
           else
             npx tauri build --target ${{ matrix.target }}
           fi
+      - name: Give the update package a per-architecture name
+        # both Mac targets produce "Tacho Viewer.app.tar.gz"; the manifest and the release need them apart
+        if: contains(matrix.target, 'apple-darwin')
+        shell: bash
+        run: |
+          cd src-tauri/target/${{ matrix.target }}/release/bundle/macos
+          for f in *.app.tar.gz*; do [ -e "$f" ] && mv "$f" "${f/.app.tar.gz/_${{ matrix.target }}.app.tar.gz}"; done; ls
       - uses: actions/upload-artifact@v4
         with:
           name: tacho-viewer-${{ matrix.target }}
