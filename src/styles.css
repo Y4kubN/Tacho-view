@@ -92,3 +92,8 @@ nav .spacer { flex: 1; }
 .sev.VSI { color: var(--danger); }
 .sev.MSI { color: #fff; background: #b91c1c; border-color: #b91c1c; }
 .cards small.note { display: block; margin: 4px 0 0; }
+.list tr.clickable { cursor: pointer; }
+.list tr.clickable:hover { background: var(--panel); }
+.list td.warn { color: var(--work); }
+.list td.bad { color: var(--danger); }
+.list tr.ignored { opacity: 0.45; text-decoration: line-through; }

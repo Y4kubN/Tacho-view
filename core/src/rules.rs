@@ -16,6 +16,15 @@ pub struct Violation {
     pub severity: &'static str,
 }
 
+/// Specific condition entered on the card.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Condition {
+    /// UTC ISO time
+    pub time: String,
+    /// 1 / 2 = out of scope begin / end, 3 / 4 = ferry or train begin / end (Annex 1B)
+    pub kind: u8,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Rest,
@@ -28,6 +37,8 @@ struct Iv {
     start: i64,
     end: i64,
     kind: Kind,
+    /// activity recorded while driving as a crew (two drivers)
+    team: bool,
 }
 
 impl Iv {
@@ -69,18 +80,78 @@ pub(crate) fn day_index(date: &str) -> Option<i64> {
     Some(days_from_civil(*p.first()?, *p.get(1)?, *p.get(2)?))
 }
 
-/// Continuous timeline in UTC minutes since epoch; gaps between records become rest.
-fn timeline(days: &[Day]) -> Vec<Iv> {
-    fn add(out: &mut Vec<Iv>, iv: Iv) {
-        match out.last_mut() {
-            Some(last) if last.kind == iv.kind && last.end == iv.start => last.end = iv.end,
-            _ => out.push(iv),
+fn add(out: &mut Vec<Iv>, iv: Iv) {
+    match out.last_mut() {
+        Some(last) if last.kind == iv.kind && last.end == iv.start && (iv.kind == Kind::Rest || last.team == iv.team) => last.end = iv.end,
+        _ => out.push(iv),
+    }
+}
+
+/// UTC minutes since epoch of "YYYY-MM-DDTHH:MM..." or "YYYY-MM-DD HH:MM".
+pub(crate) fn minutes_of(ts: &str) -> Option<i64> {
+    let h: i64 = ts.get(11..13)?.parse().ok()?;
+    let m: i64 = ts.get(14..16)?.parse().ok()?;
+    Some(day_index(ts.get(..10)?)? * 1440 + h * 60 + m)
+}
+
+/// (start, end) of every `begin`..`begin + 1` pair; a period still open at the end of the data runs on.
+fn condition_periods(conds: &[Condition], begin: u8) -> Vec<(i64, i64)> {
+    let mut ev: Vec<(i64, u8)> = conds.iter().filter_map(|c| Some((minutes_of(&c.time)?, c.kind))).collect();
+    ev.sort();
+    let (mut out, mut open) = (Vec::new(), None);
+    for (t, k) in ev {
+        if k == begin {
+            open.get_or_insert(t);
+        } else if k == begin + 1 {
+            if let Some(s) = open.take() {
+                out.push((s, t));
+            }
         }
     }
+    out.extend(open.map(|s| (s, i64::MAX)));
+    out
+}
+
+/// Applies the card's specific conditions to the timeline: driving while "out of scope" does not count
+/// as driving, and on a ferry or train up to 60 minutes of other work per crossing count as rest (Art. 9(1)).
+// shortcut: the "at most two interruptions" and bunk conditions of Art. 9(1) are not checked.
+fn adjust(tl: Vec<Iv>, out_of_scope: &[(i64, i64)], ferry: &[(i64, i64)]) -> Vec<Iv> {
+    let mut budget = vec![60i64; ferry.len()];
+    let mut out: Vec<Iv> = Vec::new();
+    for iv in tl {
+        let mut cuts = vec![iv.start, iv.end];
+        cuts.extend(out_of_scope.iter().chain(ferry).flat_map(|&(a, b)| [a, b]).filter(|&p| p > iv.start && p < iv.end));
+        cuts.sort();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let (s, e) = (w[0], w[1]);
+            let mut piece = Iv { start: s, end: e, ..iv };
+            if piece.kind == Kind::Driving && out_of_scope.iter().any(|&(a, b)| s >= a && s < b) {
+                piece.kind = Kind::Other;
+            }
+            let crossing = ferry.iter().position(|&(a, b)| s >= a && s < b);
+            if let (Kind::Other, Some(i)) = (piece.kind, crossing) {
+                let take = budget[i].min(e - s);
+                budget[i] -= take;
+                if take > 0 {
+                    add(&mut out, Iv { end: s + take, kind: Kind::Rest, ..piece });
+                    piece.start = s + take;
+                }
+            }
+            if piece.end > piece.start {
+                add(&mut out, piece);
+            }
+        }
+    }
+    out
+}
+
+/// Continuous timeline in UTC minutes since epoch; gaps between records become rest.
+fn timeline(days: &[Day]) -> Vec<Iv> {
     let mut out: Vec<Iv> = Vec::new();
     let mut push = |iv: Iv| {
         if let Some(end) = out.last().map(|l| l.end).filter(|&e| iv.start > e) {
-            add(&mut out, Iv { start: end, end: iv.start, kind: Kind::Rest });
+            add(&mut out, Iv { start: end, end: iv.start, kind: Kind::Rest, team: false });
         }
         add(&mut out, iv);
     };
@@ -92,7 +163,7 @@ fn timeline(days: &[Day]) -> Vec<Iv> {
                 "rest" => Kind::Rest,
                 _ => Kind::Other,
             };
-            push(Iv { start: base + s.start_min as i64, end: base + s.end_min as i64, kind });
+            push(Iv { start: base + s.start_min as i64, end: base + s.end_min as i64, kind, team: s.team && s.card_present });
         }
     }
     out
@@ -126,7 +197,13 @@ fn week_of(min: i64) -> i64 {
 }
 
 pub fn check(days: &[Day]) -> Vec<Violation> {
-    let tl = timeline(days);
+    check_with(days, &[])
+}
+
+/// Like `check`, with the specific conditions (out of scope, ferry / train) from the card.
+pub fn check_with(days: &[Day], conditions: &[Condition]) -> Vec<Violation> {
+    let out_of_scope = condition_periods(conditions, 1);
+    let tl = adjust(timeline(days), &out_of_scope, &condition_periods(conditions, 3));
     let mut out = Vec::new();
 
     // Art. 7: max 4.5 h driving, then 45 min break (or 15 + 30 in this order).
@@ -215,7 +292,10 @@ pub fn check(days: &[Day]) -> Vec<Violation> {
         if r.len() >= 1440 {
             reduced = 0;
         }
-        let (from, to) = (r.end, r.end + 1440);
+        let from = r.end;
+        // two drivers (crew): a 9 h rest is due within 30 h instead of 11 h within 24 h (Art. 8(5))
+        let crew = tl.iter().any(|x| x.team && x.kind != Kind::Rest && x.start < from + 1440 && x.end > from);
+        let to = from + if crew { 1800 } else { 1440 };
         if !tl.iter().any(|x| x.kind != Kind::Rest && x.start < to && x.end > from) {
             continue;
         }
@@ -229,7 +309,7 @@ pub fn check(days: &[Day]) -> Vec<Violation> {
             .collect();
         let best = rests.iter().copied().max().unwrap_or(0);
         let split = rests.iter().position(|&l| l >= 180).is_some_and(|p| rests[p + 1..].iter().any(|&l| l >= 540));
-        if best >= 660 || split {
+        if best >= 660 || split || (crew && best >= 540) {
             continue;
         }
         if best >= 540 {
@@ -251,6 +331,29 @@ pub fn check(days: &[Day]) -> Vec<Violation> {
             out.push(v("weekly_rest_late", pair[0].end, gap, 8640));
         }
     }
+    // Art. 8(6): a reduced weekly rest (24 to 45 h) is made up by extra rest, attached to another rest of at
+    // least 9 h, before the end of the third following week. Extra = rest beyond a usual 11 h daily or 45 h weekly rest.
+    let (data_start, data_end) = (tl.first().map_or(0, |i| i.start), tl.last().map_or(0, |i| i.end));
+    let week_begin = |w: i64| (w * 7 - 3) * 1440;
+    let weeks: std::collections::BTreeSet<i64> = tl.iter().map(|i| week_of(i.start)).collect();
+    for &w in &weeks {
+        if week_begin(w) < data_start || week_begin(w + 4) > data_end {
+            continue; // not enough data to judge this week
+        }
+        let best = tl.iter().filter(|i| i.kind == Kind::Rest && week_of(i.start) == w).map(Iv::len).max().unwrap_or(0);
+        if !(1440..2700).contains(&best) {
+            continue;
+        }
+        let credit: i64 = tl
+            .iter()
+            .filter(|i| i.kind == Kind::Rest && i.len() >= 540 && (w + 1..=w + 3).contains(&week_of(i.start)))
+            .map(|i| if i.len() >= 1440 { (i.len() - 2700).max(0) } else { (i.len() - 660).max(0) })
+            .sum();
+        if credit < 2700 - best {
+            out.push(v("weekly_rest_not_compensated", week_begin(w), credit, 2700 - best));
+        }
+    }
+
     let mut regular: std::collections::BTreeSet<i64> = Default::default();
     let mut worked: std::collections::BTreeSet<i64> = Default::default();
     for iv in &tl {
@@ -267,6 +370,8 @@ pub fn check(days: &[Day]) -> Vec<Violation> {
         }
     }
 
+    // infringements that begin while the driver was out of scope do not count
+    out.retain(|x| !minutes_of(&x.at).is_some_and(|t| out_of_scope.iter().any(|&(a, b)| t >= a && t < b)));
     out.sort_by(|a, b| a.at.cmp(&b.at));
     out
 }
@@ -389,5 +494,68 @@ mod tests {
         spec.push(("2026-12-13", day));
         let r = check(&days(&spec));
         assert!(rules(&r).contains(&"reduced_weekly_rests"), "{:?}", r);
+    }
+
+    fn cond(time: &str, kind: u8) -> Condition {
+        Condition { time: time.to_string(), kind }
+    }
+
+    /// Rest 18:00-02:30 (8.5 h), 40 min work, rest until 06:00, work again.
+    fn interrupted_rest() -> Vec<Day> {
+        days(&[
+            ("2026-12-06", &[]),
+            ("2026-12-07", &[(360, 600, "driving"), (645, 1080, "work")]),
+            ("2026-12-08", &[(150, 190, "work"), (360, 600, "work")]),
+        ])
+    }
+
+    #[test]
+    fn ferry_interruption_counts_as_rest() {
+        let d = interrupted_rest();
+        assert!(rules(&check(&d)).contains(&"daily_rest"), "{:?}", check(&d));
+        let ferry = [cond("2026-12-08T02:30:00Z", 3), cond("2026-12-08T03:10:00Z", 4)];
+        assert!(!rules(&check_with(&d, &ferry)).contains(&"daily_rest"), "{:?}", check_with(&d, &ferry));
+    }
+
+    #[test]
+    fn out_of_scope_period_is_not_judged() {
+        let d = interrupted_rest();
+        let oos = [cond("2026-12-07T05:00:00Z", 1), cond("2026-12-08T23:00:00Z", 2)];
+        assert!(check_with(&d, &oos).is_empty(), "{:?}", check_with(&d, &oos));
+    }
+
+    #[test]
+    fn crew_has_30_hours_for_the_daily_rest() {
+        // 18 h work, then 9 h rest: too late for a single driver, fine for a crew
+        let mut d = days(&[("2026-12-06", &[]), ("2026-12-07", &[(360, 1440, "work")]), ("2026-12-08", &[(540, 600, "work")])]);
+        assert!(rules(&check(&d)).contains(&"daily_rest"), "{:?}", check(&d));
+        for s in d.iter_mut().flat_map(|x| x.segments.iter_mut()).filter(|s| s.activity != "rest") {
+            s.team = true;
+        }
+        assert!(!rules(&check(&d)).contains(&"daily_rest"), "{:?}", check(&d));
+    }
+
+    /// Mondays to Saturdays 06:00-19:00 work (11 h daily rest, 35 h weekly rest); optionally no work on the
+    /// Monday of week `no_monday_in`, which makes the weekly rest that starts the Saturday before 59 h.
+    fn work_weeks(weeks: i64, no_monday_in: Option<i64>) -> Vec<Day> {
+        let start = days_from_civil(2026, 11, 30);
+        (0..weeks * 7)
+            .map(|i| {
+                let works = i % 7 < 6 && !(i % 7 == 0 && no_monday_in == Some(i / 7));
+                let seg = |a, b, act| Segment { start_min: a, end_min: b, activity: act, card_present: true, team: false };
+                let segments = if works { vec![seg(0, 360, "rest"), seg(360, 1140, "work"), seg(1140, 1440, "rest")] } else { vec![seg(0, 1440, "rest")] };
+                let (y, m, d) = civil_from_days(start + i);
+                Day { date: format!("{y:04}-{m:02}-{d:02}"), distance_km: 0, segments }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reduced_weekly_rest_needs_compensation() {
+        let uncompensated = check(&work_weeks(6, None));
+        assert!(uncompensated.iter().any(|x| x.rule == "weekly_rest_not_compensated" && x.at == "2026-11-30 00:00"), "{uncompensated:?}");
+        // week 1 has a 59 h weekly rest: 14 h of extra rest, more than the 10 h missing after week 0
+        let compensated = check(&work_weeks(6, Some(2)));
+        assert!(!compensated.iter().any(|x| x.rule == "weekly_rest_not_compensated" && x.at == "2026-11-30 00:00"), "{compensated:?}");
     }
 }

@@ -1,8 +1,8 @@
 import { Gap, fmtDate } from "../types";
 
 const DAY = 86400000;
-const daysUntil = (iso: string) => Math.ceil((Date.parse(iso.slice(0, 10)) - Date.now()) / DAY);
-const addDays = (iso: string, n: number) => new Date(Date.parse(iso.slice(0, 10)) + n * DAY).toISOString().slice(0, 10);
+export const daysUntil = (iso: string) => Math.ceil((Date.parse(iso.slice(0, 10)) - Date.now()) / DAY);
+export const addDays = (iso: string, n: number) => new Date(Date.parse(iso.slice(0, 10)) + n * DAY).toISOString().slice(0, 10);
 
 /**
  * Warnings for the overview: download deadline (card every 28 days, vehicle unit every 90 days,
