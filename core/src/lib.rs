@@ -44,6 +44,65 @@ pub struct Driver {
     pub vehicles: Vec<VehicleUse>,
     pub files: Vec<String>,
     pub violations: Vec<rules::Violation>,
+    /// Approximate time of the newest download: ISO time or YYYY-MM-DD (UTC).
+    pub last_download: String,
+    /// Dates not covered by any download (between the oldest and the newest file).
+    pub gaps: Vec<Gap>,
+    pub places: Vec<Place>,
+    /// (first, last) date of each download, used to find `gaps`.
+    #[serde(skip)]
+    pub ranges: Vec<(String, String)>,
+}
+
+/// Begin or end of a daily work period as entered on the card.
+#[derive(Serialize, Clone, Debug)]
+pub struct Place {
+    pub time: String,
+    /// true = begin of the work period, false = end
+    pub begin: bool,
+    /// NationNumeric code (Annex 1B), e.g. 12 = CZ
+    pub country: u64,
+    pub odometer: u64,
+}
+
+/// Inclusive range of dates (YYYY-MM-DD) missing between downloads.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Gap {
+    pub from: String,
+    pub to: String,
+}
+
+fn date_of_index(i: i64) -> String {
+    let (y, m, d) = rules::civil_from_days(i);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Dates that no download covers, given each download's (first, last) date.
+pub fn coverage_gaps(ranges: &[(String, String)]) -> Vec<Gap> {
+    let mut r: Vec<(i64, i64)> = ranges
+        .iter()
+        .filter_map(|(a, b)| Some((rules::day_index(a)?, rules::day_index(b)?)))
+        .collect();
+    r.sort();
+    let mut gaps = Vec::new();
+    let mut covered_to: Option<i64> = None;
+    for (a, b) in r {
+        if let Some(end) = covered_to {
+            if a > end + 1 {
+                gaps.push(Gap { from: date_of_index(end + 1), to: date_of_index(a - 1) });
+            }
+        }
+        covered_to = Some(covered_to.map_or(b, |e| e.max(b)));
+    }
+    gaps
+}
+
+pub(crate) fn range_of<'a>(dates: impl Iterator<Item = &'a String>) -> Vec<(String, String)> {
+    let v: Vec<&String> = dates.collect();
+    match (v.iter().min(), v.iter().max()) {
+        (Some(a), Some(b)) => vec![((*a).clone(), (*b).clone())],
+        _ => vec![],
+    }
 }
 
 /// One parsed card download.
@@ -119,7 +178,7 @@ pub fn parse_card(file: &str, v: &Value) -> Option<CardDownload> {
         return None;
     }
     // Gen1 application holds the same days as Gen2 and tachoparser decodes it reliably.
-    let days = v["card_driver_activity_1"]["decoded_activity_daily_records"]
+    let days: Vec<Day> = v["card_driver_activity_1"]["decoded_activity_daily_records"]
         .as_array()
         .map(|a| a.as_slice())
         .unwrap_or(&[])
@@ -154,6 +213,22 @@ pub fn parse_card(file: &str, v: &Value) -> Option<CardDownload> {
             odometer_end: r["vehicle_odometer_end"].as_u64().unwrap_or(0),
         })
         .collect();
+    let places = v["card_place_daily_work_period_1"]["place_records"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|r| {
+            let time = r["entry_time"].as_str()?.to_string();
+            (!time.starts_with("1970")).then(|| Place {
+                time,
+                begin: r["entry_type_daily_work_period"].as_u64() == Some(0),
+                country: r["daily_work_period_country"].as_u64().unwrap_or(0),
+                odometer: r["vehicle_odometer_value"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect();
+    let ranges = range_of(days.iter().map(|d| &d.date));
     Some(CardDownload {
         file: file.to_string(),
         driver: Driver {
@@ -165,6 +240,10 @@ pub fn parse_card(file: &str, v: &Value) -> Option<CardDownload> {
             vehicles,
             files: vec![file.to_string()],
             violations: Vec::new(),
+            last_download: s(&v["last_card_download_1"], &["last_card_download"]),
+            gaps: Vec::new(),
+            places,
+            ranges,
         },
     })
 }
@@ -177,17 +256,23 @@ fn newest_day(d: &CardDownload) -> String {
 /// newest download wins, because the last day of an older download is usually unfinished.
 pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
     downloads.sort_by_key(newest_day);
-    let mut by_card: BTreeMap<String, (Driver, BTreeMap<String, Day>, BTreeMap<String, VehicleUse>)> =
+    #[allow(clippy::type_complexity)]
+    let mut by_card: BTreeMap<String, (Driver, BTreeMap<String, Day>, BTreeMap<String, VehicleUse>, BTreeMap<String, Place>)> =
         BTreeMap::new();
     for d in downloads {
         let entry = by_card
             .entry(d.driver.card_number.clone())
-            .or_insert_with(|| (d.driver.clone(), BTreeMap::new(), BTreeMap::new()));
+            .or_insert_with(|| (d.driver.clone(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new()));
         entry.0.surname = d.driver.surname.clone();
         entry.0.first_names = d.driver.first_names.clone();
         entry.0.card_expiry = d.driver.card_expiry.clone();
         if !entry.0.files.contains(&d.file) {
             entry.0.files.push(d.file.clone());
+            entry.0.ranges.extend(d.driver.ranges.iter().cloned());
+        }
+        entry.0.last_download = entry.0.last_download.clone().max(d.driver.last_download.clone());
+        for p in d.driver.places {
+            entry.3.insert(format!("{}|{}", p.time, p.begin), p);
         }
         for day in d.driver.days {
             entry.1.insert(day.date.clone(), day);
@@ -198,8 +283,14 @@ pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
     }
     by_card
         .into_values()
-        .map(|(mut drv, days, vehicles)| {
+        .map(|(mut drv, days, vehicles, places)| {
             drv.days = days.into_values().collect();
+            drv.places = places.into_values().rev().collect();
+            drv.gaps = coverage_gaps(&drv.ranges);
+            // the card stores the previous download time, so the newest recorded day is the better lower bound
+            if let Some(last) = drv.days.last() {
+                drv.last_download = drv.last_download.clone().max(last.date.clone());
+            }
             drv.vehicles = vehicles.into_values().rev().collect();
             drv.violations = rules::check(&drv.days);
             drv
@@ -228,7 +319,6 @@ fn collect_ddd(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 /// Reads every .ddd file below `dir`. `parse(bytes, is_vehicle)` runs tachoparser in `-vu` or `-card` mode.
-// shortcut: re-parses the whole folder on every load (fine for a few dozen files), add a SQLite cache when it gets slow.
 pub fn load_folder(
     dir: &std::path::Path,
     parse: impl Fn(&[u8], bool) -> Result<Value, String>,
@@ -291,6 +381,14 @@ mod tests {
             "card_driver_activity_1": {"decoded_activity_daily_records": recs},
             "card_vehicles_used_1": {"card_vehicle_records": []}
         })
+    }
+
+    #[test]
+    fn coverage_gaps_between_downloads() {
+        let r = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let gaps = coverage_gaps(&[r("2026-03-01", "2026-03-31"), r("2026-01-01", "2026-02-10"), r("2026-02-01", "2026-02-15")]);
+        assert_eq!(gaps, vec![Gap { from: "2026-02-16".into(), to: "2026-02-28".into() }]);
+        assert!(coverage_gaps(&[r("2026-01-01", "2026-01-31"), r("2026-02-01", "2026-02-05")]).is_empty());
     }
 
     #[test]

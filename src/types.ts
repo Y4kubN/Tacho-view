@@ -38,7 +38,26 @@ export interface Driver {
   vehicles: VehicleUse[];
   files: string[];
   violations: Violation[];
+  last_download: string;
+  gaps: Gap[];
+  places: Place[];
 }
+
+export interface Gap {
+  from: string;
+  to: string;
+}
+
+export interface Place {
+  time: string;
+  begin: boolean;
+  country: number;
+  odometer: number;
+}
+
+/** NationNumeric codes (Annex 1B) as country abbreviations. */
+const COUNTRIES = ["", "A", "AL", "AND", "ARM", "AZ", "B", "BG", "BIH", "BY", "CH", "CY", "CZ", "D", "DK", "E", "EST", "F", "FIN", "FL", "FO", "UK", "GE", "GR", "H", "HR", "I", "IRL", "IS", "KZ", "L", "LT", "LV", "M", "MC", "MD", "MK", "N", "NL", "P", "PL", "RO", "RSM", "RUS", "S", "SK", "SLO", "TM", "TR", "UA", "V", "YU", "MNE", "SRB"];
+export const countryName = (code: number) => COUNTRIES[code] || `kód ${code}`;
 
 export interface CardSession {
   card_number: string;
@@ -79,6 +98,8 @@ export interface Vehicle {
   events: VuEvent[];
   calibrations: Calibration[];
   files: string[];
+  last_download: string;
+  gaps: Gap[];
 }
 
 export interface FolderData {

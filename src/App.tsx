@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { check, Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import DayTimeline from "./components/DayTimeline";
+import MonthBars, { MONTHS } from "./components/MonthBars";
 import MonthCalendar from "./components/MonthCalendar";
+import Notices from "./components/Notices";
+import { buildSheets, exportXlsx } from "./export";
 import {
   ACTIVITY_LABEL,
   ACTIVITY_ORDER,
@@ -12,6 +17,7 @@ import {
   FolderData,
   VIOLATION_TEXT,
   VehicleDay,
+  countryName,
   dateOf,
   eventText,
   fmtDate,
@@ -22,15 +28,20 @@ import {
 } from "./types";
 
 type Mode = "driver" | "vehicle";
-type View = "overview" | "calendar" | "day" | "violations" | "vehicles" | "events";
+type View = "overview" | "calendar" | "day" | "stats" | "violations" | "vehicles" | "places" | "events";
 
 const VIEWS: Record<Mode, [View, string][]> = {
-  driver: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["violations", "Přestupky"], ["vehicles", "Použitá vozidla"]],
-  vehicle: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["events", "Události"]],
+  driver: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["stats", "Statistiky"], ["violations", "Přestupky"], ["vehicles", "Použitá vozidla"], ["places", "Místa"]],
+  vehicle: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["stats", "Statistiky"], ["events", "Události"]],
 };
 
+const inTauri = "__TAURI_INTERNALS__" in window;
+// new files on the NAS are picked up by re-reading the folder; parsed files come from the cache, so this is cheap
+// shortcut: polls instead of file-system events (SMB shares often do not deliver them)
+const REFRESH_MS = 5 * 60 * 1000;
+
 async function loadFolder(path: string): Promise<FolderData> {
-  if ("__TAURI_INTERNALS__" in window) return invoke<FolderData>("load_folder", { path });
+  if (inTauri) return invoke<FolderData>("load_folder", { path });
   // Browser-only UI development: serve a FolderData JSON as public/dev-data.json (git-ignored).
   return (await fetch("/dev-data.json")).json();
 }
@@ -51,23 +62,49 @@ export default function App() {
   const [view, setView] = useState<View>("overview");
   const [month, setMonth] = useState("");
   const [date, setDate] = useState("");
+  const [year, setYear] = useState("");
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [updating, setUpdating] = useState(false);
 
-  async function reload(path = folder) {
+  async function reload(path = folder, quiet = false) {
     if (!path) return;
-    setLoading(true);
+    if (!quiet) setLoading(true);
     setError("");
     try {
       setData(await loadFolder(path));
     } catch (e) {
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
   }
 
   useEffect(() => {
     reload();
+    if (inTauri) check().then(setUpdate).catch(() => {}); // offline or no release yet: no banner
   }, []);
+
+  useEffect(() => {
+    const refresh = () => reload(folder, true);
+    const timer = setInterval(refresh, REFRESH_MS);
+    window.addEventListener("focus", refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [folder]);
+
+  async function installUpdate() {
+    if (!update) return;
+    setUpdating(true);
+    try {
+      await update.downloadAndInstall();
+      await relaunch();
+    } catch (e) {
+      setError(`Aktualizace se nepodařila: ${e}`);
+      setUpdating(false);
+    }
+  }
 
   async function pickFolder() {
     const picked = await open({ directory: true, title: "Složka se soubory .ddd" });
@@ -108,6 +145,28 @@ export default function App() {
     setDate(d);
     setMonth(d.slice(0, 7));
     setView("day");
+  }
+
+  const years = [...new Set(dayList.map((d) => d.date.slice(0, 4)))];
+  const shownYear = year || lastDate.slice(0, 4);
+  const monthly = Array.from({ length: 12 }, (_, i) => {
+    const key = `${shownYear}-${String(i + 1).padStart(2, "0")}`;
+    const ds = dayList.filter((d) => d.date.startsWith(key));
+    return {
+      driving: ds.reduce((s, d) => s + minutesOf(d, "driving"), 0),
+      work: ds.reduce((s, d) => s + minutesOf(d, "work"), 0),
+      km: ds.reduce((s, d) => s + d.distance_km, 0),
+      violations: (driver?.violations ?? []).filter((v) => dateOf(v.at, local).startsWith(key)).length,
+    };
+  });
+
+  async function exportExcel() {
+    const name = driver ? `${driver.surname} ${driver.first_names}` : vehicle?.registration || vehicle?.vin || "data";
+    try {
+      await exportXlsx(name.trim(), buildSheets(driver, vehicle, dayList, local));
+    } catch (e) {
+      setError(`Export se nepodařil: ${e}`);
+    }
   }
 
   const hasAny = !!data && (data.drivers.length > 0 || data.vehicles.length > 0);
@@ -165,7 +224,18 @@ export default function App() {
         </select>
       </header>
 
+      {update && (
+        <div className="update">
+          Je k dispozici verze {update.version}.
+          <button onClick={installUpdate} disabled={updating}>{updating ? "Aktualizuji…" : "Aktualizovat"}</button>
+        </div>
+      )}
+
       {error && <p className="error">{error}</p>}
+
+      <h2 className="print-only">
+        {driver ? `${driver.first_names} ${driver.surname}` : vehicle?.registration} · {VIEWS[mode].find(([v]) => v === view)?.[1]}
+      </h2>
 
       {(driver || vehicle) && (
         <nav>
@@ -175,11 +245,15 @@ export default function App() {
               {v === "violations" && driver && driver.violations.length > 0 && ` (${driver.violations.length})`}
             </button>
           ))}
+          <span className="spacer" />
+          {inTauri && <button onClick={exportExcel} title="Uloží všechna data vybraného řidiče nebo vozidla">Export do Excelu</button>}
+          <button onClick={() => window.print()} title="Vytiskne zobrazenou stránku, v tiskovém okně jde zvolit Uložit jako PDF">Tisk / PDF</button>
         </nav>
       )}
 
       {driver && view === "overview" && (
         <section className="overview">
+          <Notices lastDownload={driver.last_download} downloadEveryDays={28} cardExpiry={driver.card_expiry} gaps={driver.gaps} />
           <div className="cards">
             <div><span>Řidič</span>{driver.first_names} {driver.surname}</div>
             <div><span>Číslo karty</span>{driver.card_number}</div>
@@ -196,6 +270,7 @@ export default function App() {
 
       {vehicle && view === "overview" && (
         <section className="overview">
+          <Notices lastDownload={vehicle.last_download} downloadEveryDays={90} gaps={vehicle.gaps} />
           <div className="cards">
             <div><span>SPZ</span>{vehicle.registration}</div>
             <div><span>VIN</span>{vehicle.vin}</div>
@@ -295,6 +370,56 @@ export default function App() {
           ) : (
             <p>Pro tento den není záznam.</p>
           )}
+        </section>
+      )}
+
+      {(driver || vehicle) && view === "stats" && (
+        <section>
+          <div className="toolbar">
+            <select value={shownYear} onChange={(e) => setYear(e.target.value)} title="Rok">
+              {years.map((y) => <option key={y}>{y}</option>)}
+            </select>
+            <span>
+              Za rok: řízení {fmtMin(monthly.reduce((s, m) => s + m.driving, 0))} h, {monthly.reduce((s, m) => s + m.km, 0)} km
+            </span>
+          </div>
+          <MonthBars title={`Doba řízení po měsících (h), ${shownYear}`} values={monthly.map((m) => m.driving / 60)} unit="h" />
+          <MonthBars title={`Ujeté kilometry po měsících, ${shownYear}`} values={monthly.map((m) => m.km)} unit="km" />
+          <table className="list">
+            <thead>
+              <tr><th>Měsíc</th><th>Řízení</th><th>Práce</th><th>Km</th>{driver && <th>Přestupky</th>}</tr>
+            </thead>
+            <tbody>
+              {monthly.map((m, i) => (
+                <tr key={i}>
+                  <td>{MONTHS[i]}</td>
+                  <td>{fmtMin(m.driving)} h</td>
+                  <td>{fmtMin(m.work)} h</td>
+                  <td>{m.km}</td>
+                  {driver && <td>{m.violations || ""}</td>}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {driver && view === "places" && (
+        <section>
+          <p className="note">Začátky a konce směn, jak je řidič zadal do tachografu.</p>
+          <table className="list">
+            <thead><tr><th>Čas</th><th>Směna</th><th>Stát</th><th>Stav km</th></tr></thead>
+            <tbody>
+              {driver.places.map((p, i) => (
+                <tr key={i}>
+                  <td>{fmtTime(p.time, local)}</td>
+                  <td>{p.begin ? "začátek" : "konec"}</td>
+                  <td>{countryName(p.country)}</td>
+                  <td>{p.odometer}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </section>
       )}
 
