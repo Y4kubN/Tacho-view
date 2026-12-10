@@ -12,6 +12,8 @@ pub struct Violation {
     pub at: String,
     pub value_min: i64,
     pub limit_min: i64,
+    /// "MI" | "SI" | "VSI" | "MSI", or "" when the data does not say how serious it is
+    pub severity: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -97,7 +99,25 @@ fn timeline(days: &[Day]) -> Vec<Iv> {
 }
 
 fn v(rule: &'static str, at: i64, value: i64, limit: i64) -> Violation {
-    Violation { rule, at: fmt(at), value_min: value, limit_min: limit }
+    Violation { rule, at: fmt(at), value_min: value, limit_min: limit, severity: severity(rule, value, limit) }
+}
+
+/// Category per Annex III of Directive 2006/22/EC as replaced by Delegated Directive (EU) 2024/846
+/// (rows B5–B16, C1–C3, D4–D6, D19–D21). `steps` are the lower bounds of SI, VSI and MSI.
+fn severity(rule: &str, value: i64, limit: i64) -> &'static str {
+    let h = |x: f64| (x * 60.0) as i64;
+    let over = |steps: &[i64]| ["MI", "SI", "VSI", "MSI"][steps.iter().filter(|&&s| value >= s).count()];
+    match rule {
+        "daily_driving" => over(&[h(11.0), h(12.0), h(15.0)]),
+        "weekly_driving" => over(&[h(60.0), h(65.0), h(70.0)]),
+        "biweekly_driving" => over(&[h(100.0), h(105.0), h(112.5)]),
+        "continuous_driving" => over(&[h(5.0), h(6.0)]),
+        // value is the gap since the last weekly rest; the table counts the hours past six days
+        "weekly_rest_late" => ["MI", "SI", "VSI"][[h(3.0), h(12.0)].iter().filter(|&&s| value - limit >= s).count()],
+        // shorter rest is worse: 8–9 h MI, 7–8 h SI, under 7 h VSI
+        "daily_rest" => ["MI", "SI", "VSI"][[h(8.0), h(7.0)].iter().filter(|&&s| value < s).count()],
+        _ => "",
+    }
 }
 
 /// Monday-based week number (1970-01-01 was a Thursday).
@@ -254,6 +274,23 @@ pub fn check(days: &[Day]) -> Vec<Violation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn severity_follows_annex_iii_thresholds() {
+        assert_eq!(severity("daily_driving", 630, 600), "MI");
+        assert_eq!(severity("daily_driving", 660, 600), "SI");
+        assert_eq!(severity("daily_driving", 900, 600), "MSI");
+        assert_eq!(severity("weekly_driving", 3400, 3360), "MI");
+        assert_eq!(severity("weekly_driving", 4200, 3360), "MSI");
+        assert_eq!(severity("continuous_driving", 280, 270), "MI");
+        assert_eq!(severity("continuous_driving", 400, 270), "VSI");
+        assert_eq!(severity("daily_rest", 509, 540), "MI");
+        assert_eq!(severity("daily_rest", 443, 540), "SI");
+        assert_eq!(severity("daily_rest", 300, 540), "VSI");
+        assert_eq!(severity("weekly_rest_late", 8640 + 100, 8640), "MI");
+        assert_eq!(severity("weekly_rest_late", 8640 + 800, 8640), "VSI");
+        assert_eq!(severity("reduced_weekly_rests", 0, 2700), "");
+    }
     use crate::Segment;
 
     /// Builds days from (date, [(start_min, end_min, activity)]) with the rest of each day as rest.

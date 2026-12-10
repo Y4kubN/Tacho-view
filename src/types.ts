@@ -27,7 +27,16 @@ export interface Violation {
   at: string; // UTC "YYYY-MM-DD HH:MM"
   value_min: number;
   limit_min: number;
+  severity: "" | "MI" | "SI" | "VSI" | "MSI";
 }
+
+/** Infringement categories, Directive 2006/22/EC Annex III. */
+export const SEVERITY_TEXT: Record<string, string> = {
+  MI: "menší",
+  SI: "závažný",
+  VSI: "velmi závažný",
+  MSI: "nejzávažnější",
+};
 
 export interface Driver {
   card_number: string;
