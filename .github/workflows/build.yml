@@ -91,7 +91,8 @@ jobs:
   updater-manifest:
     # latest.json tells installed apps which version is newest and where its signed package is
     needs: installers
-    if: github.event_name == 'push'
+    # publish updates for the platforms that did build, even if another platform's runner never started
+    if: always() && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
