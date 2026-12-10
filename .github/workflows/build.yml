@@ -28,9 +28,8 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          # Intel runner: separate capacity from the often-full arm64 pool
+          # one Intel build for all Macs (runs on Apple Silicon via Rosetta): hosted arm64 runners were never acquired
+          # shortcut: no native Apple Silicon build, add a macos-latest/aarch64 entry once arm64 runners are picked up
           - os: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
@@ -59,6 +58,10 @@ jobs:
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+      - id: version
+        if: github.event_name == 'push'
+        shell: bash
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Attach installers to the GitHub release
         # every merge to main becomes a downloadable pre-release
         if: github.event_name == 'push'
@@ -66,7 +69,7 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: Tacho Viewer (sestavení ${{ github.run_number }})
+          name: Tacho Viewer ${{ steps.version.outputs.version }} (sestavení ${{ github.run_number }})
           prerelease: true
           files: |
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe

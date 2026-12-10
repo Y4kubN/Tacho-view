@@ -61,3 +61,4 @@ nav { display: flex; gap: 8px; align-items: center; margin: 16px 0; }
 .list th, .list td { border-bottom: 1px solid var(--line); padding: 6px 12px; text-align: left; font-size: 14px; }
 .calendar .mark { color: var(--danger); margin-left: 6px; }
 h3 { font-size: 15px; margin: 20px 0 8px; }
+header .version { color: var(--muted); font-size: 12px; font-weight: normal; }

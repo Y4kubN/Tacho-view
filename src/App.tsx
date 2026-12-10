@@ -116,7 +116,7 @@ export default function App() {
   return (
     <div className="app">
       <header>
-        <strong>Tacho Viewer</strong>
+        <strong>Tacho Viewer</strong> <small className="version">{__APP_VERSION__}</small>
         <button onClick={pickFolder}>Vybrat složku</button>
         <button onClick={() => reload()} disabled={!folder || loading}>
           {loading ? "Načítám…" : "Znovu načíst"}
