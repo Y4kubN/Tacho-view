@@ -28,9 +28,8 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          # Intel runner: separate capacity from the often-full arm64 pool
+          # one Intel build for all Macs (runs on Apple Silicon via Rosetta): hosted arm64 runners were never acquired
+          # shortcut: no native Apple Silicon build, add a macos-latest/aarch64 entry once arm64 runners are picked up
           - os: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
