@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod compare;
 pub mod rules;
 pub mod vehicle;
 
@@ -34,7 +35,7 @@ pub struct VehicleUse {
     pub odometer_end: u64,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Default)]
 pub struct Driver {
     pub card_number: String,
     pub surname: String,
@@ -49,6 +50,9 @@ pub struct Driver {
     /// Dates not covered by any download (between the oldest and the newest file).
     pub gaps: Vec<Gap>,
     pub places: Vec<Place>,
+    /// Ferry / train and out-of-scope entries from the card.
+    pub conditions: Vec<rules::Condition>,
+    pub comparisons: Vec<compare::Comparison>,
     /// (first, last) date of each download, used to find `gaps`.
     #[serde(skip)]
     pub ranges: Vec<(String, String)>,
@@ -228,6 +232,17 @@ pub fn parse_card(file: &str, v: &Value) -> Option<CardDownload> {
             })
         })
         .collect();
+    let conditions = v["specific_conditions_1"]["specific_condition_records"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|r| {
+            let time = r["entry_time"].as_str().filter(|t| !t.starts_with("1970"))?.to_string();
+            let kind = r["specific_condition_type"].as_u64().filter(|&k| (1..=4).contains(&k))? as u8;
+            Some(rules::Condition { time, kind })
+        })
+        .collect();
     let ranges = range_of(days.iter().map(|d| &d.date));
     Some(CardDownload {
         file: file.to_string(),
@@ -243,6 +258,8 @@ pub fn parse_card(file: &str, v: &Value) -> Option<CardDownload> {
             last_download: s(&v["last_card_download_1"], &["last_card_download"]),
             gaps: Vec::new(),
             places,
+            conditions,
+            comparisons: Vec::new(),
             ranges,
         },
     })
@@ -257,12 +274,12 @@ fn newest_day(d: &CardDownload) -> String {
 pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
     downloads.sort_by_key(newest_day);
     #[allow(clippy::type_complexity)]
-    let mut by_card: BTreeMap<String, (Driver, BTreeMap<String, Day>, BTreeMap<String, VehicleUse>, BTreeMap<String, Place>)> =
+    let mut by_card: BTreeMap<String, (Driver, BTreeMap<String, Day>, BTreeMap<String, VehicleUse>, BTreeMap<String, Place>, BTreeMap<String, rules::Condition>)> =
         BTreeMap::new();
     for d in downloads {
         let entry = by_card
             .entry(d.driver.card_number.clone())
-            .or_insert_with(|| (d.driver.clone(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new()));
+            .or_insert_with(|| (d.driver.clone(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new()));
         entry.0.surname = d.driver.surname.clone();
         entry.0.first_names = d.driver.first_names.clone();
         entry.0.card_expiry = d.driver.card_expiry.clone();
@@ -274,6 +291,9 @@ pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
         for p in d.driver.places {
             entry.3.insert(format!("{}|{}", p.time, p.begin), p);
         }
+        for c in d.driver.conditions {
+            entry.4.insert(format!("{}|{}", c.time, c.kind), c);
+        }
         for day in d.driver.days {
             entry.1.insert(day.date.clone(), day);
         }
@@ -283,7 +303,7 @@ pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
     }
     by_card
         .into_values()
-        .map(|(mut drv, days, vehicles, places)| {
+        .map(|(mut drv, days, vehicles, places, conditions)| {
             drv.days = days.into_values().collect();
             drv.places = places.into_values().rev().collect();
             drv.gaps = coverage_gaps(&drv.ranges);
@@ -292,7 +312,8 @@ pub fn merge(mut downloads: Vec<CardDownload>) -> Vec<Driver> {
                 drv.last_download = drv.last_download.clone().max(last.date.clone());
             }
             drv.vehicles = vehicles.into_values().rev().collect();
-            drv.violations = rules::check(&drv.days);
+            drv.conditions = conditions.into_values().collect();
+            drv.violations = rules::check_with(&drv.days, &drv.conditions);
             drv
         })
         .collect()
@@ -354,7 +375,12 @@ pub fn load_folder(
             Err(e) => errors.push(format!("{name}: {e}")),
         }
     }
-    FolderData { drivers: merge(downloads), vehicles: vehicle::merge_vehicles(vehicles), errors }
+    let vehicles = vehicle::merge_vehicles(vehicles);
+    let mut drivers = merge(downloads);
+    for d in &mut drivers {
+        d.comparisons = compare::compare(d, &vehicles);
+    }
+    FolderData { drivers, vehicles, errors }
 }
 
 #[cfg(test)]

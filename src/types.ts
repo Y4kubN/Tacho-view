@@ -50,6 +50,29 @@ export interface Driver {
   last_download: string;
   gaps: Gap[];
   places: Place[];
+  conditions: Condition[];
+  comparisons: Comparison[];
+}
+
+/** Specific condition entered on the card: 1/2 out of scope begin/end, 3/4 ferry or train begin/end. */
+export interface Condition {
+  time: string;
+  kind: number;
+}
+export const CONDITION_TEXT: Record<number, string> = {
+  1: "Mimo působnost: začátek",
+  2: "Mimo působnost: konec",
+  3: "Trajekt nebo vlak: začátek",
+  4: "Trajekt nebo vlak: konec",
+};
+
+export interface Comparison {
+  registration: string;
+  from: string;
+  to: string;
+  card_driving_min: number;
+  vehicle_driving_min: number;
+  status: "ok" | "differs" | "not_in_vehicle";
 }
 
 export interface Gap {
@@ -136,6 +159,7 @@ export const VIOLATION_TEXT: Record<string, string> = {
   reduced_daily_rests: "Více než 3 zkrácené denní odpočinky",
   weekly_rest_late: "Týdenní odpočinek později než po 6 dnech",
   reduced_weekly_rests: "Ve 2 týdnech chybí běžný týdenní odpočinek 45 h",
+  weekly_rest_not_compensated: "Zkrácený týdenní odpočinek nebyl do 3 týdnů vyrovnán",
 };
 
 /** Count-type rules carry a number of occurrences, not minutes. */

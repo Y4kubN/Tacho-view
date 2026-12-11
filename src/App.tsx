@@ -6,14 +6,17 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import DayTimeline from "./components/DayTimeline";
 import MonthBars, { MONTHS } from "./components/MonthBars";
 import MonthCalendar from "./components/MonthCalendar";
+import Fleet from "./components/Fleet";
 import Notices from "./components/Notices";
 import { buildSheets, exportXlsx } from "./export";
 import {
   ACTIVITY_LABEL,
   ACTIVITY_ORDER,
   CALIBRATION_TEXT,
+  CONDITION_TEXT,
   COUNT_RULES,
   Day,
+  Driver,
   SEVERITY_TEXT,
   FolderData,
   VIOLATION_TEXT,
@@ -28,11 +31,12 @@ import {
   toLocalDays,
 } from "./types";
 
-type Mode = "driver" | "vehicle";
-type View = "overview" | "calendar" | "day" | "stats" | "violations" | "vehicles" | "places" | "events";
+type Mode = "all" | "driver" | "vehicle";
+type View = "overview" | "calendar" | "day" | "stats" | "violations" | "vehicles" | "places" | "events" | "report" | "compare";
 
 const VIEWS: Record<Mode, [View, string][]> = {
-  driver: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["stats", "Statistiky"], ["violations", "Přestupky"], ["vehicles", "Použitá vozidla"], ["places", "Místa"]],
+  driver: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["stats", "Statistiky"], ["violations", "Přestupky"], ["vehicles", "Použitá vozidla"], ["places", "Místa"], ["report", "Měsíční zpráva"], ["compare", "Karta × vozidlo"]],
+  all: [],
   vehicle: [["overview", "Přehled"], ["calendar", "Kalendář"], ["day", "Den"], ["stats", "Statistiky"], ["events", "Události"]],
 };
 
@@ -66,6 +70,15 @@ export default function App() {
   const [year, setYear] = useState("");
   const [update, setUpdate] = useState<Update | null>(null);
   const [updating, setUpdating] = useState(false);
+  // infringements the user marked as not to be judged (e.g. a case the rules do not model); kept per computer
+  const [ignored, setIgnored] = useState<Set<string>>(new Set(JSON.parse(localStorage.getItem("ignored") ?? "[]")));
+  const vkey = (card: string, v: { rule: string; at: string }) => `${card}|${v.rule}|${v.at}`;
+  function toggleIgnored(key: string) {
+    const next = new Set(ignored);
+    if (!next.delete(key)) next.add(key);
+    localStorage.setItem("ignored", JSON.stringify([...next]));
+    setIgnored(next);
+  }
 
   async function reload(path = folder, quiet = false) {
     if (!path) return;
@@ -128,7 +141,12 @@ export default function App() {
   const rawDays: Day[] = driver?.days ?? vehicle?.days ?? [];
   const dayList = useMemo(() => (local ? toLocalDays(rawDays) : rawDays), [rawDays, local]);
   const days = useMemo(() => new Map(dayList.map((d) => [d.date, d] as [string, Day])), [dayList]);
-  const violationDates = useMemo(() => new Set((driver?.violations ?? []).map((v) => dateOf(v.at, local))), [driver, local]);
+  const active = useMemo(
+    () => (driver?.violations ?? []).filter((v) => !ignored.has(vkey(driver!.card_number, v))),
+    [driver, ignored],
+  );
+  const activeCount = (d: Driver) => d.violations.filter((v) => !ignored.has(vkey(d.card_number, v))).length;
+  const violationDates = useMemo(() => new Set(active.map((v) => dateOf(v.at, local))), [active, local]);
 
   // open on the last day with any activity, not the stub left over from the UTC-to-local cut
   const lastDate = (dayList.findLast((d) => d.segments.some((s) => s.activity !== "rest")) ?? dayList.at(-1))?.date ?? "";
@@ -157,21 +175,21 @@ export default function App() {
       driving: ds.reduce((s, d) => s + minutesOf(d, "driving"), 0),
       work: ds.reduce((s, d) => s + minutesOf(d, "work"), 0),
       km: ds.reduce((s, d) => s + d.distance_km, 0),
-      violations: (driver?.violations ?? []).filter((v) => dateOf(v.at, local).startsWith(key)).length,
+      violations: active.filter((v) => dateOf(v.at, local).startsWith(key)).length,
     };
   });
 
   async function exportExcel() {
     const name = driver ? `${driver.surname} ${driver.first_names}` : vehicle?.registration || vehicle?.vin || "data";
     try {
-      await exportXlsx(name.trim(), buildSheets(driver, vehicle, dayList, local));
+      await exportXlsx(name.trim(), buildSheets(driver && { ...driver, violations: active }, vehicle, dayList, local));
     } catch (e) {
       setError(`Export se nepodařil: ${e}`);
     }
   }
 
   const hasAny = !!data && (data.drivers.length > 0 || data.vehicles.length > 0);
-  const current = mode === "driver" ? driver?.card_number : vehicle?.vin;
+  const current = mode === "driver" ? driver?.card_number : mode === "vehicle" ? vehicle?.vin : "";
 
   return (
     <div className="app">
@@ -190,6 +208,7 @@ export default function App() {
               select(m as Mode, id);
             }}
           >
+            <option value="all:">Přehled všech</option>
             {data!.drivers.length > 0 && (
               <optgroup label="Řidiči">
                 {data!.drivers.map((d) => (
@@ -243,13 +262,83 @@ export default function App() {
           {VIEWS[mode].map(([v, label]) => (
             <button key={v} className={view === v ? "active" : ""} onClick={() => setView(v)}>
               {label}
-              {v === "violations" && driver && driver.violations.length > 0 && ` (${driver.violations.length})`}
+              {v === "violations" && driver && active.length > 0 && ` (${active.length})`}
             </button>
           ))}
           <span className="spacer" />
           {inTauri && <button onClick={exportExcel} title="Uloží všechna data vybraného řidiče nebo vozidla">Export do Excelu</button>}
           <button onClick={() => window.print()} title="Vytiskne zobrazenou stránku, v tiskovém okně jde zvolit Uložit jako PDF">Tisk / PDF</button>
         </nav>
+      )}
+
+      {mode === "all" && hasAny && (
+        <Fleet drivers={data!.drivers} vehicles={data!.vehicles} activeCount={activeCount} onPick={(m, id) => { select(m, id); setView("overview"); }} />
+      )}
+
+      {driver && view === "report" && (
+        <section className="report">
+          <div className="toolbar">
+            <button onClick={() => setMonth(shiftMonth(shownMonth, -1))}>‹</button>
+            <strong>{shownMonth.slice(5)}/{shownMonth.slice(0, 4)}</strong>
+            <button onClick={() => setMonth(shiftMonth(shownMonth, 1))}>›</button>
+          </div>
+          <h3 className="print-only">Měsíční zpráva {shownMonth.slice(5)}/{shownMonth.slice(0, 4)}: {driver.first_names} {driver.surname}, karta {driver.card_number}</h3>
+          {(() => {
+            const ds = dayList.filter((d) => d.date.startsWith(shownMonth));
+            const sum = (a: "driving" | "work" | "availability") => ds.reduce((t, d) => t + minutesOf(d, a), 0);
+            const vs = active.filter((v) => dateOf(v.at, local).startsWith(shownMonth));
+            return (
+              <>
+                <table className="list">
+                  <thead><tr><th>Den</th><th>Řízení</th><th>Práce</th><th>Pohotovost</th><th>Km</th></tr></thead>
+                  <tbody>
+                    {ds.map((d) => (
+                      <tr key={d.date}>
+                        <td>{fmtDate(d.date)}</td>
+                        <td>{fmtMin(minutesOf(d, "driving"))}</td>
+                        <td>{fmtMin(minutesOf(d, "work"))}</td>
+                        <td>{fmtMin(minutesOf(d, "availability"))}</td>
+                        <td>{d.distance_km}</td>
+                      </tr>
+                    ))}
+                    <tr><th>Celkem</th><th>{fmtMin(sum("driving"))}</th><th>{fmtMin(sum("work"))}</th><th>{fmtMin(sum("availability"))}</th><th>{ds.reduce((t, d) => t + d.distance_km, 0)}</th></tr>
+                  </tbody>
+                </table>
+                <h3>Přestupky v měsíci</h3>
+                {vs.length === 0 ? <p>Žádné.</p> : (
+                  <ul>{vs.map((v, i) => <li key={i}>{fmtTime(v.at, local)}: {VIOLATION_TEXT[v.rule] ?? v.rule}{v.severity && ` (${v.severity})`}</li>)}</ul>
+                )}
+                <p className="note">Informativní přehled z dat na kartě, nenahrazuje oficiální výstup z analytického programu. Tacho Viewer {__APP_VERSION__}.</p>
+              </>
+            );
+          })()}
+        </section>
+      )}
+
+      {driver && view === "compare" && (
+        <section>
+          <p className="note">
+            Porovnání doby řízení zapsané na kartě s řidičským slotem tachografu vozidla (tolerance 5 min). Porovnávají
+            se jen období, za která máš stažená data karty i vozidla.
+          </p>
+          {driver.comparisons.length === 0 ? <p>Žádná společná období karty a vozidla.</p> : (
+            <table className="list">
+              <thead><tr><th>SPZ</th><th>Od</th><th>Do</th><th>Řízení na kartě</th><th>Řízení ve vozidle</th><th>Výsledek</th></tr></thead>
+              <tbody>
+                {driver.comparisons.map((c, i) => (
+                  <tr key={i}>
+                    <td>{c.registration}</td>
+                    <td>{fmtTime(c.from, local)}</td>
+                    <td>{fmtTime(c.to, local)}</td>
+                    <td>{fmtMin(c.card_driving_min)}</td>
+                    <td>{fmtMin(c.vehicle_driving_min)}</td>
+                    <td className={c.status === "ok" ? "" : "warn"}>{c.status === "ok" ? "souhlasí" : c.status === "differs" ? "liší se" : "karta ve vozidle není zaznamenána"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
       )}
 
       {driver && view === "overview" && (
@@ -264,11 +353,11 @@ export default function App() {
             <div><span>Ujeto celkem</span>{driver.days.reduce((s, d) => s + d.distance_km, 0)} km</div>
             <div>
               <span>Přestupky</span>
-              {driver.violations.length}
-              {driver.violations.length > 0 && (
+              {active.length}
+              {active.length > 0 && (
                 <small className="note">
                   {(["MSI", "VSI", "SI", "MI"] as const)
-                    .map((s) => [s, driver.violations.filter((v) => v.severity === s).length] as const)
+                    .map((s) => [s, active.filter((v) => v.severity === s).length] as const)
                     .filter(([, n]) => n > 0)
                     .map(([s, n]) => `${n}× ${SEVERITY_TEXT[s]}`)
                     .join(", ")}
@@ -343,7 +432,7 @@ export default function App() {
                   </div>
                 ))}
               </div>
-              {driver && driver.violations.filter((v) => dateOf(v.at, local) === shownDate).map((v, i) => (
+              {driver && active.filter((v) => dateOf(v.at, local) === shownDate).map((v, i) => (
                 <p key={i} className="error">● {VIOLATION_TEXT[v.rule] ?? v.rule}</p>
               ))}
               {vehicle && (day as VehicleDay).sessions?.length > 0 && (
@@ -439,24 +528,33 @@ export default function App() {
       {driver && view === "violations" && (
         <section>
           <p className="note">
-            Informativní výpočet podle nařízení (ES) 561/2006. Nezohledňuje trajekt nebo vlak, výjimky ani posádku
-            dvou řidičů; dny bez záznamu na kartě se počítají jako odpočinek. Vážnost podle přílohy III směrnice
-            2006/22/ES (MI menší, SI závažný, VSI velmi závažný, MSI nejzávažnější).
+            Informativní výpočet podle nařízení (ES) 561/2006. Zohledňuje trajekt nebo vlak a „mimo působnost“ zadané
+            na kartě, posádku dvou řidičů a vyrovnání zkráceného týdenního odpočinku. Nezná ostatní výjimky podle
+            čl. 12 ani omezení počtu přerušení; dny bez záznamu na kartě se počítají jako odpočinek. Vážnost podle
+            přílohy III směrnice 2006/22/ES v znění 2024/846 (MI menší, SI závažný, VSI velmi závažný, MSI nejzávažnější;
+            zatím se hodnotí jen řízení, přestávky, denní odpočinek a pozdní týdenní odpočinek). Přestupek, který
+            považuješ za chybný výpočet, můžeš zaškrtnutím vyřadit; vyřazení se pamatuje jen v tomto počítači.
           </p>
+          {driver.conditions.length > 0 && (
+            <p className="note">
+              Zadáno na kartě: {driver.conditions.map((c) => `${CONDITION_TEXT[c.kind]} ${fmtTime(c.time, local)}`).join("; ")}
+            </p>
+          )}
           {driver.violations.length === 0 ? (
             <p>Žádné přestupky.</p>
           ) : (
             <table className="list">
-              <thead><tr><th>Kdy</th><th>Pravidlo</th><th>Vážnost</th><th>Skutečnost</th><th>Limit</th><th></th></tr></thead>
+              <thead><tr><th>Kdy</th><th>Pravidlo</th><th>Vážnost</th><th>Skutečnost</th><th>Limit</th><th></th><th>Nepočítat</th></tr></thead>
               <tbody>
                 {driver.violations.map((v, i) => (
-                  <tr key={i}>
+                  <tr key={i} className={ignored.has(vkey(driver.card_number, v)) ? "ignored" : ""}>
                     <td>{fmtTime(v.at, local)}</td>
                     <td>{VIOLATION_TEXT[v.rule] ?? v.rule}</td>
                     <td>{v.severity && <span className={`sev ${v.severity}`} title={SEVERITY_TEXT[v.severity]}>{v.severity} · {SEVERITY_TEXT[v.severity]}</span>}</td>
                     <td>{COUNT_RULES.has(v.rule) ? `${v.value_min}×` : v.value_min > 0 ? `${fmtMin(v.value_min)} h` : ""}</td>
                     <td>{COUNT_RULES.has(v.rule) ? `${v.limit_min}×` : `${fmtMin(v.limit_min)} h`}</td>
                     <td><button onClick={() => openDay(dateOf(v.at, local))}>Ukázat den</button></td>
+                    <td><input type="checkbox" checked={ignored.has(vkey(driver.card_number, v))} onChange={() => toggleIgnored(vkey(driver.card_number, v))} /></td>
                   </tr>
                 ))}
               </tbody>

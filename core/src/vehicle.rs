@@ -42,7 +42,7 @@ pub struct Calibration {
     pub odometer: Option<u64>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Default)]
 pub struct Vehicle {
     pub vin: String,
     pub registration: String,
